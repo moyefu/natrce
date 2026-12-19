@@ -1,5 +1,6 @@
 /target
 /dist
+/DEV_ALIGN.md
 /web/server-ui/node_modules
 /web/server-ui/dist
 /web/client-ui/node_modules

@@ -4,7 +4,7 @@ use axum::{
     extract::{Path, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use chrono::{Duration, Utc};
@@ -78,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/settings", get(get_admin_settings).put(update_admin_settings))
         .route("/api/admin/settings/test-smtp", post(test_smtp))
         .route("/api/admin/users", get(list_users))
+        .route("/api/admin/rooms/{id}", delete(admin_delete_room))
         .route("/api/admin/audit-logs", get(list_audit_logs))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/networks/{id}", patch(update_network))
@@ -497,6 +498,24 @@ async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
             })
             .collect(),
     ))
+}
+
+async fn admin_delete_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let res = sqlx::query("DELETE FROM networks WHERE id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(err_resp(StatusCode::NOT_FOUND, "房间不存在"));
+    }
+    write_audit(&state.pool, Some(&admin.sub), "admin_delete_room", &id, "").await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Serialize)]

@@ -3,7 +3,7 @@ import { ref, onMounted, computed } from 'vue'
 import {
   LayoutDashboard,
   Laptop,
-  Network,
+  Radio,
   Settings,
   ShieldCheck,
   Users,
@@ -11,10 +11,17 @@ import {
   CheckCircle2,
   XCircle,
   Ban,
-  Plus,
   Mail,
-  Link2,
   RefreshCw,
+  Trash2,
+  Shield,
+  Zap,
+  Globe,
+  Cpu,
+  ArrowRight,
+  Monitor,
+  Smartphone,
+  Router as RouterIcon,
 } from 'lucide-vue-next'
 
 const token = ref(localStorage.getItem('molian_server_token') || '')
@@ -24,11 +31,15 @@ const pubInfo = ref({
   relay_allowed: false,
   allow_register: true,
   require_email_verify: false,
+  stun_host: '',
+  stun_port: 3478,
   needs_setup: false,
 })
 
+// landing | auth | console
+const view = ref('landing')
 const tab = ref('dashboard')
-const authMode = ref('login') // login | register
+const authMode = ref('login')
 const toast = ref('')
 const loading = ref(false)
 
@@ -48,7 +59,7 @@ const stats = ref({
   nat_distribution: {},
 })
 const devices = ref([])
-const networks = ref([])
+const rooms = ref([])
 const users = ref([])
 const logs = ref([])
 const settings = ref({
@@ -66,9 +77,6 @@ const settings = ref({
   smtp_tls: true,
 })
 const testEmail = ref('')
-const newNetName = ref('')
-const newNetCidr = ref('10.144.0.0/24')
-const inviteResult = ref('')
 
 const isPublic = computed(() => pubInfo.value.server_mode === 'public')
 const isAdmin = computed(() => user.value?.role === 'admin')
@@ -113,28 +121,39 @@ async function loadAll() {
   if (!token.value) return
   try {
     user.value = await api('/api/auth/me')
-    const [st, devs, nets] = await Promise.all([
-      api('/api/dashboard/stats'),
-      api('/api/devices'),
-      api('/api/networks'),
-    ])
-    stats.value = st
+    const [devs] = await Promise.all([api('/api/devices')])
     devices.value = devs
-    networks.value = nets
     if (user.value.role === 'admin') {
-      const [s, u, l] = await Promise.all([
+      const [st, nets, s, u, l] = await Promise.all([
+        api('/api/dashboard/stats'),
+        api('/api/networks'),
         api('/api/admin/settings'),
         api('/api/admin/users'),
         api('/api/admin/audit-logs'),
       ])
+      stats.value = st
+      rooms.value = nets
       settings.value = s
       users.value = u
       logs.value = l
     }
-  } catch (e) {
+  } catch {
     token.value = ''
     localStorage.removeItem('molian_server_token')
     user.value = null
+  }
+}
+
+function openAuth(mode = 'login') {
+  authMode.value = mode
+  view.value = 'auth'
+}
+
+function enterConsole() {
+  if (user.value) {
+    view.value = 'console'
+  } else {
+    openAuth('login')
   }
 }
 
@@ -147,6 +166,7 @@ async function doSetup() {
     pubInfo.value.needs_setup = false
     notify('管理员初始化成功')
     await loadAll()
+    view.value = 'console'
   } catch (e) {
     notify(e.message)
   } finally {
@@ -162,6 +182,7 @@ async function doLogin() {
     localStorage.setItem('molian_server_token', res.token)
     notify('登录成功')
     await loadAll()
+    view.value = 'console'
   } catch (e) {
     notify(e.message)
   } finally {
@@ -190,6 +211,7 @@ async function doRegister() {
     localStorage.setItem('molian_server_token', res.token)
     notify('注册并登录成功')
     await loadAll()
+    view.value = 'console'
   } catch (e) {
     notify(e.message)
   } finally {
@@ -201,6 +223,7 @@ function logout() {
   token.value = ''
   user.value = null
   localStorage.removeItem('molian_server_token')
+  view.value = 'landing'
 }
 
 async function approve(deviceId, status) {
@@ -231,26 +254,12 @@ async function bindIp(dev) {
   }
 }
 
-async function createNet() {
-  if (!newNetName.value.trim()) return notify('请输入网络名称')
+async function deleteRoom(room) {
+  if (!window.confirm(`确定删除房间「${room.name}」(房间号 ${room.room_code})？该房间内设备连接将被清理。`)) return
   try {
-    await api('/api/networks', {
-      method: 'POST',
-      body: JSON.stringify({ name: newNetName.value, cidr: newNetCidr.value }),
-    })
-    newNetName.value = ''
-    notify('虚拟网络已创建')
+    await api(`/api/admin/rooms/${room.id}`, { method: 'DELETE' })
+    notify('房间已删除')
     await loadAll()
-  } catch (e) {
-    notify(e.message)
-  }
-}
-
-async function genInvite(netId) {
-  try {
-    const res = await api(`/api/networks/${netId}/invites`, { method: 'POST' })
-    inviteResult.value = res.token
-    notify(`邀请码已生成: ${res.token}`)
   } catch (e) {
     notify(e.message)
   }
@@ -296,7 +305,7 @@ onMounted(async () => {
       {{ toast }}
     </div>
 
-    <!-- Setup Screen -->
+    <!-- Setup Screen (first run only) -->
     <div v-if="pubInfo.needs_setup" class="flex min-h-screen items-center justify-center p-4">
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center gap-3">
@@ -311,24 +320,140 @@ onMounted(async () => {
           <input v-model="setupForm.email" type="email" placeholder="管理员邮箱" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
           <input v-model="setupForm.username" placeholder="管理员用户名" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
           <input v-model="setupForm.password" type="password" placeholder="密码（至少 8 位）" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
-          <button :disabled="loading" class="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-700">
-            完成初始化并进入面板
-          </button>
+          <button :disabled="loading" class="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-700">完成初始化并进入面板</button>
         </form>
       </div>
     </div>
 
+    <!-- Official Landing Page -->
+    <div v-else-if="view === 'landing'" class="min-h-screen flex flex-col">
+      <header class="sticky top-0 z-30 border-b border-slate-200/80 bg-white/80 backdrop-blur dark:border-slate-800/80 dark:bg-slate-950/80">
+        <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-3.5">
+          <div class="flex items-center gap-3">
+            <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-base font-bold text-white shadow-sm">墨</div>
+            <div class="flex items-center gap-2.5">
+              <span class="text-lg font-bold tracking-tight">墨连 MoLian</span>
+              <span
+                class="hidden rounded-full px-2.5 py-0.5 text-[11px] font-medium sm:inline-block"
+                :class="isPublic ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'"
+              >
+                {{ isPublic ? '公共纯 P2P 节点' : '自建节点' }}
+              </span>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-3">
+            <a href="https://github.com/moyefu/natrce" target="_blank" rel="noopener" class="hidden text-sm text-slate-500 hover:text-slate-900 dark:hover:text-slate-200 sm:inline-block">GitHub</a>
+            <button
+              v-if="user"
+              @click="enterConsole"
+              class="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-700"
+            >
+              进入控制台 <ArrowRight class="h-4 w-4" />
+            </button>
+            <button
+              v-else
+              @click="openAuth('login')"
+              class="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-700"
+            >
+              登录 / 注册
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="flex-1">
+        <!-- Hero -->
+        <section class="relative overflow-hidden py-20 sm:py-28">
+          <div class="mx-auto max-w-4xl px-6 text-center">
+            <div class="mb-5 inline-flex items-center gap-2 rounded-full border border-indigo-200 bg-indigo-50/70 px-3.5 py-1 text-xs font-medium text-indigo-700 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-300">
+              <Zap class="h-3.5 w-3.5" /> P2P 优先 · 虚拟网卡直连 · 端到端零知识加密
+            </div>
+            <h1 class="text-4xl font-extrabold tracking-tight sm:text-5xl">
+              一键内网穿透，<br class="sm:hidden" />让两台设备真正 <span class="text-indigo-600">P2P 直连</span>
+            </h1>
+            <p class="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-slate-600 dark:text-slate-400">
+              墨连（MoLian）通过最新的 P2P 打洞算法实现两点直连，无需依赖第三方流量中转；在双方均无公网 IP 与 IPv6 的情况下，仍可满足包括对称型 NAT 在内的大多数连接需求。采用 TCP / UDP 双协议与端到端加密，低延迟、高隐私，适用于家庭摄像头直连、NAS 访问、远程控制与游戏联机串流。
+            </p>
+            <div class="mt-9 flex flex-wrap items-center justify-center gap-3.5">
+              <button
+                @click="user ? enterConsole() : openAuth(pubInfo.allow_register ? 'register' : 'login')"
+                class="flex items-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
+              >
+                {{ user ? '进入控制台' : (pubInfo.allow_register ? '立即注册账号' : '登录账号') }}
+                <ArrowRight class="h-4 w-4" />
+              </button>
+              <a
+                href="https://github.com/moyefu/natrce/releases"
+                target="_blank"
+                rel="noopener"
+                class="rounded-xl border border-slate-300 bg-white px-6 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              >
+                下载客户端
+              </a>
+            </div>
+          </div>
+        </section>
+
+        <!-- Features -->
+        <section class="mx-auto max-w-6xl px-6 pb-16">
+          <div class="grid gap-5 md:grid-cols-3">
+            <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+              <div class="mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-300"><Zap class="h-5 w-5" /></div>
+              <h3 class="font-bold">真 P2P 直连 · 无中转成本</h3>
+              <p class="mt-2 text-sm leading-relaxed text-slate-500 dark:text-slate-400">
+                数据传输直接走双方设备之间，跑满宽带上行，降低延迟与服务器带宽开销；自建服务端还支持按需开启辅助中转兜底。
+              </p>
+            </div>
+            <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+              <div class="mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950 dark:text-emerald-300"><Shield class="h-5 w-5" /></div>
+              <h3 class="font-bold">端到端加密 · 零知识传输</h3>
+              <p class="mt-2 text-sm leading-relaxed text-slate-500 dark:text-slate-400">
+                采用 X25519 密钥交换与 ChaCha20-Poly1305 AEAD 加密并内置防重放窗口，即便经过自建中转服务器也无法解密数据。
+              </p>
+            </div>
+            <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+              <div class="mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-950 dark:text-sky-300"><Globe class="h-5 w-5" /></div>
+              <h3 class="font-bold">房间号组网 · 极简跨端体验</h3>
+              <p class="mt-2 text-sm leading-relaxed text-slate-500 dark:text-slate-400">
+                任意客户端创建服务即可生成固定 6 位数字房间号（可选 4 位密码），同账号自动发现接入，轻松暴露摄像头与 NAS 内网段。
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Platforms -->
+        <section class="mx-auto max-w-6xl px-6 pb-20">
+          <div class="rounded-2xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
+            <div class="mb-4 text-xs font-semibold uppercase tracking-wider text-slate-400">全平台轻量兼容 · 单二进制开箱即用</div>
+            <div class="flex flex-wrap items-center justify-center gap-6 text-sm text-slate-600 dark:text-slate-300">
+              <span class="flex items-center gap-2"><Monitor class="h-4 w-4 text-indigo-600" /> Windows</span>
+              <span class="flex items-center gap-2"><Cpu class="h-4 w-4 text-indigo-600" /> Linux / ARM / x86</span>
+              <span class="flex items-center gap-2"><RouterIcon class="h-4 w-4 text-indigo-600" /> OpenWrt / MIPS 路由器</span>
+              <span class="flex items-center gap-2"><Monitor class="h-4 w-4 text-indigo-600" /> macOS</span>
+              <span class="flex items-center gap-2"><Smartphone class="h-4 w-4 text-indigo-600" /> Android（规划中）</span>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="border-t border-slate-200 py-6 text-center text-xs text-slate-400 dark:border-slate-800">
+        墨连 MoLian · 模式：{{ pubInfo.server_mode }}
+        <span v-if="pubInfo.stun_host"> · STUN: {{ pubInfo.stun_host }}:{{ pubInfo.stun_port }}</span>
+      </footer>
+    </div>
+
     <!-- Auth Screen -->
-    <div v-else-if="!user" class="flex min-h-screen items-center justify-center p-4">
+    <div v-else-if="view === 'auth'" class="flex min-h-screen items-center justify-center p-4">
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center justify-between">
-          <div class="flex items-center gap-3">
+          <button @click="view = 'landing'" class="flex items-center gap-3 text-left">
             <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
             <div>
               <h1 class="text-xl font-bold">墨连 MoLian</h1>
-              <p class="text-xs text-slate-500">服务端管理控制台</p>
+              <p class="text-xs text-slate-500">返回首页</p>
             </div>
-          </div>
+          </button>
           <span
             class="rounded-full px-2.5 py-1 text-xs font-medium"
             :class="isPublic ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'"
@@ -361,40 +486,89 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- Main Dashboard -->
+    <!-- Normal User Account & Client Guide View -->
+    <div v-else-if="view === 'console' && !isAdmin" class="mx-auto max-w-3xl px-4 py-10">
+      <header class="mb-6 flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <div class="flex items-center gap-3">
+          <button @click="view = 'landing'" class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 font-bold text-white">墨</button>
+          <div>
+            <h1 class="font-bold">欢迎，{{ user?.username }}</h1>
+            <p class="text-xs text-slate-500">{{ user?.email }}</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <button @click="view = 'landing'" class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs hover:bg-slate-50 dark:border-slate-700">官网首页</button>
+          <button @click="logout" class="flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs text-rose-600 hover:bg-rose-50 dark:border-slate-700"><LogOut class="h-3.5 w-3.5" /> 退出</button>
+        </div>
+      </header>
+
+      <div class="mb-6 rounded-2xl border border-indigo-200 bg-indigo-50/70 p-6 dark:border-indigo-900 dark:bg-indigo-950/50">
+        <h2 class="text-base font-bold text-indigo-900 dark:text-indigo-200">请使用「墨连客户端」创建服务或加入组网</h2>
+        <p class="mt-1.5 text-sm text-indigo-700/80 dark:text-indigo-300/80">
+          所有子网创建、6 位数字房间号管理、子网申报与端口映射均在客户端完成。打开客户端后使用当前账号登录即可开始使用。
+        </p>
+        <div class="mt-4 flex flex-wrap gap-3">
+          <a href="https://github.com/moyefu/natrce/releases" target="_blank" rel="noopener" class="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700">下载客户端</a>
+        </div>
+      </div>
+
+      <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div class="border-b border-slate-200 px-5 py-3 text-sm font-semibold dark:border-slate-800">我的设备（只读）</div>
+        <table class="w-full text-left text-sm">
+          <thead class="bg-slate-50 text-xs text-slate-500 dark:bg-slate-950">
+            <tr><th class="px-4 py-2.5">设备</th><th class="px-4 py-2.5">平台</th><th class="px-4 py-2.5">虚拟 IP</th><th class="px-4 py-2.5">状态</th></tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            <tr v-for="d in devices" :key="d.id">
+              <td class="px-4 py-3 font-medium">
+                <span class="mr-2 inline-block h-2 w-2 rounded-full" :class="d.online ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                {{ d.name }}
+              </td>
+              <td class="px-4 py-3 text-xs text-slate-500">{{ d.os }}/{{ d.arch }}</td>
+              <td class="px-4 py-3 font-mono text-xs">{{ d.virtual_ip }}</td>
+              <td class="px-4 py-3 text-xs">{{ d.online ? '在线' : '离线' }}</td>
+            </tr>
+            <tr v-if="!devices.length"><td colspan="4" class="px-4 py-8 text-center text-xs text-slate-400">暂无设备，请打开客户端登录绑定</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Admin Operations Console -->
     <div v-else class="flex min-h-screen">
       <aside class="w-60 shrink-0 border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <div class="mb-6 flex items-center gap-3 px-2">
+        <button @click="view = 'landing'" class="mb-6 flex w-full items-center gap-3 px-2 text-left">
           <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 font-bold text-white">墨</div>
           <div>
             <div class="font-bold leading-tight">墨连 MoLian</div>
-            <div class="text-[11px] text-slate-500">{{ isPublic ? 'natrce.moyefu.cn · 纯P2P' : '自建服务端' }}</div>
+            <div class="text-[11px] text-slate-500">{{ isPublic ? '公共纯 P2P 运维' : '自建服务端运维' }}</div>
           </div>
-        </div>
+        </button>
         <nav class="space-y-1 text-sm">
           <button @click="tab = 'dashboard'" :class="tab === 'dashboard' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
             <LayoutDashboard class="h-4 w-4" /> 概览仪表盘
+          </button>
+          <button @click="tab = 'rooms'" :class="tab === 'rooms' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
+            <Radio class="h-4 w-4" /> 活跃房间监控
           </button>
           <button @click="tab = 'devices'" :class="tab === 'devices' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
             <Laptop class="h-4 w-4" /> 设备与审批
             <span v-if="stats.pending_devices" class="ml-auto rounded-full bg-amber-100 px-2 py-0.5 text-[11px] text-amber-700 dark:bg-amber-950 dark:text-amber-300">{{ stats.pending_devices }}</span>
           </button>
-          <button @click="tab = 'networks'" :class="tab === 'networks' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
-            <Network class="h-4 w-4" /> 虚拟网络
-          </button>
-          <button v-if="isAdmin" @click="tab = 'users'" :class="tab === 'users' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
+          <button @click="tab = 'users'" :class="tab === 'users' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
             <Users class="h-4 w-4" /> 用户管理
           </button>
-          <button v-if="isAdmin" @click="tab = 'settings'" :class="tab === 'settings' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
+          <button @click="tab = 'settings'" :class="tab === 'settings' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
             <Settings class="h-4 w-4" /> 系统与 SMTP
           </button>
-          <button v-if="isAdmin" @click="tab = 'audit'" :class="tab === 'audit' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
+          <button @click="tab = 'audit'" :class="tab === 'audit' ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'" class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 font-medium">
             <ShieldCheck class="h-4 w-4" /> 审计日志
           </button>
         </nav>
 
         <div class="mt-8 border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
-          <div class="mb-2 px-2 font-medium text-slate-700 dark:text-slate-300">{{ user.username }} ({{ user.role }})</div>
+          <div class="mb-2 px-2 font-medium text-slate-700 dark:text-slate-300">{{ user?.username }} (admin)</div>
+          <button @click="view = 'landing'" class="mb-1 flex w-full items-center gap-2 rounded-xl px-2 py-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">返回官网首页</button>
           <button @click="logout" class="flex w-full items-center gap-2 rounded-xl px-2 py-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">
             <LogOut class="h-4 w-4" /> 退出登录
           </button>
@@ -406,8 +580,8 @@ onMounted(async () => {
           <h2 class="text-xl font-bold">
             {{
               tab === 'dashboard' ? '概览仪表盘' :
+              tab === 'rooms' ? '活跃房间监控（只读 / 可删除违规房间）' :
               tab === 'devices' ? '设备审批与固定虚拟 IP' :
-              tab === 'networks' ? '虚拟网络与跨账号邀请' :
               tab === 'users' ? '用户管理' :
               tab === 'settings' ? '系统与 SMTP 设置' : '审计日志'
             }}
@@ -428,7 +602,7 @@ onMounted(async () => {
             <div class="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
               <div class="text-xs text-slate-500">待审批设备</div>
               <div class="mt-2 text-3xl font-bold text-amber-500">{{ stats.pending_devices }}</div>
-              <div class="mt-1 text-xs text-slate-400">网络总数 {{ stats.total_networks }}</div>
+              <div class="mt-1 text-xs text-slate-400">活跃房间 {{ stats.total_networks }} 个</div>
             </div>
             <div class="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
               <div class="text-xs text-slate-500">辅助中转状态</div>
@@ -454,18 +628,35 @@ onMounted(async () => {
           </div>
         </div>
 
+        <!-- Active Rooms Monitor (Read-only + Delete) -->
+        <div v-if="tab === 'rooms'" class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <table class="w-full text-left text-sm">
+            <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
+              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">6 位房间号</th><th class="px-4 py-3">子网 CIDR</th><th class="px-4 py-3">密码</th><th class="px-4 py-3">创建时间</th><th class="px-4 py-3">操作</th></tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              <tr v-for="r in rooms" :key="r.id">
+                <td class="px-4 py-3 font-medium">{{ r.name }}</td>
+                <td class="px-4 py-3 font-mono font-bold text-indigo-600">{{ r.room_code || '-' }}</td>
+                <td class="px-4 py-3 font-mono text-xs">{{ r.cidr }}</td>
+                <td class="px-4 py-3 text-xs">{{ r.has_pin ? '已设密码' : '无密码' }}</td>
+                <td class="px-4 py-3 font-mono text-xs text-slate-500">{{ r.created_at }}</td>
+                <td class="px-4 py-3">
+                  <button @click="deleteRoom(r)" class="flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-xs text-rose-700 hover:bg-rose-100 dark:bg-rose-950 dark:text-rose-300">
+                    <Trash2 class="h-3.5 w-3.5" /> 删除房间
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!rooms.length"><td colspan="6" class="px-4 py-8 text-center text-sm text-slate-400">暂无客户端创建的房间</td></tr>
+            </tbody>
+          </table>
+        </div>
+
         <!-- Devices -->
         <div v-if="tab === 'devices'" class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           <table class="w-full text-left text-sm">
             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-              <tr>
-                <th class="px-4 py-3">设备名称</th>
-                <th class="px-4 py-3">平台</th>
-                <th class="px-4 py-3">虚拟 IP</th>
-                <th class="px-4 py-3">NAT 类型</th>
-                <th class="px-4 py-3">状态</th>
-                <th class="px-4 py-3">操作</th>
-              </tr>
+              <tr><th class="px-4 py-3">设备名称</th><th class="px-4 py-3">平台</th><th class="px-4 py-3">虚拟 IP</th><th class="px-4 py-3">NAT 类型</th><th class="px-4 py-3">状态</th><th class="px-4 py-3">操作</th></tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
               <tr v-for="d in devices" :key="d.id">
@@ -474,10 +665,7 @@ onMounted(async () => {
                   {{ d.name }}
                 </td>
                 <td class="px-4 py-3 text-xs text-slate-500">{{ d.os }}/{{ d.arch }}</td>
-                <td class="px-4 py-3 font-mono text-xs">
-                  {{ d.virtual_ip }}
-                  <span v-if="d.is_fixed_ip" class="ml-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:bg-indigo-950">固定</span>
-                </td>
+                <td class="px-4 py-3 font-mono text-xs">{{ d.virtual_ip }}<span v-if="d.is_fixed_ip" class="ml-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:bg-indigo-950">固定</span></td>
                 <td class="px-4 py-3 text-xs">{{ d.last_nat_type }}</td>
                 <td class="px-4 py-3">
                   <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="{
@@ -495,40 +683,9 @@ onMounted(async () => {
                   </div>
                 </td>
               </tr>
-              <tr v-if="!devices.length">
-                <td colspan="6" class="px-4 py-8 text-center text-sm text-slate-400">暂无注册设备</td>
-              </tr>
+              <tr v-if="!devices.length"><td colspan="6" class="px-4 py-8 text-center text-sm text-slate-400">暂无注册设备</td></tr>
             </tbody>
           </table>
-        </div>
-
-        <!-- Networks -->
-        <div v-if="tab === 'networks'" class="space-y-4">
-          <div class="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <input v-model="newNetName" placeholder="新建网络名称（例如：家庭NAS / 联机房间）" class="flex-1 rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm outline-none focus:border-indigo-500 dark:border-slate-700" />
-            <input v-model="newNetCidr" placeholder="网段 CIDR" class="w-40 rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm outline-none focus:border-indigo-500 dark:border-slate-700" />
-            <button @click="createNet" class="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"><Plus class="h-4 w-4" /> 创建网络</button>
-          </div>
-          <div v-if="inviteResult" class="rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950 dark:text-indigo-200">
-            最新跨账号邀请码：<span class="font-mono font-bold">{{ inviteResult }}</span>（7 天内有效，最多使用 10 次）
-          </div>
-          <div class="grid gap-4 md:grid-cols-2">
-            <div v-for="n in networks" :key="n.id" class="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-              <div class="flex items-start justify-between">
-                <div>
-                  <div class="font-bold">{{ n.name }}</div>
-                  <div class="mt-1 font-mono text-xs text-slate-500">网段：{{ n.cidr }}</div>
-                </div>
-                <button @click="genInvite(n.id)" class="flex items-center gap-1 rounded-lg border border-indigo-200 px-2.5 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:border-indigo-800">
-                  <Link2 class="h-3.5 w-3.5" /> 生成邀请码
-                </button>
-              </div>
-              <div class="mt-3 flex gap-2 text-xs">
-                <span class="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">{{ n.require_approval ? '新设备需审批' : '自动放行' }}</span>
-                <span class="rounded-full bg-slate-100 px-2.5 py-0.5 dark:bg-slate-800">{{ n.allow_relay && !isPublic ? '允许辅助中转' : '仅 P2P 直连' }}</span>
-              </div>
-            </div>
-          </div>
         </div>
 
         <!-- Users -->
@@ -559,14 +716,8 @@ onMounted(async () => {
               </div>
               <input type="checkbox" v-model="settings.allow_relay" :disabled="isPublic" class="h-4 w-4 accent-indigo-600" />
             </label>
-            <label class="flex items-center justify-between text-sm">
-              <span>允许开放注册</span>
-              <input type="checkbox" v-model="settings.allow_register" class="h-4 w-4 accent-indigo-600" />
-            </label>
-            <label class="flex items-center justify-between text-sm">
-              <span>注册强制验证邮箱验证码</span>
-              <input type="checkbox" v-model="settings.require_email_verify" class="h-4 w-4 accent-indigo-600" />
-            </label>
+            <label class="flex items-center justify-between text-sm"><span>允许开放注册</span><input type="checkbox" v-model="settings.allow_register" class="h-4 w-4 accent-indigo-600" /></label>
+            <label class="flex items-center justify-between text-sm"><span>注册强制验证邮箱验证码</span><input type="checkbox" v-model="settings.require_email_verify" class="h-4 w-4 accent-indigo-600" /></label>
             <div class="grid gap-3 sm:grid-cols-2">
               <div>
                 <label class="mb-1 block text-xs text-slate-500">默认网络 CIDR</label>
