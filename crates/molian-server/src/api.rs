@@ -1,0 +1,989 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, State, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, patch, post},
+    Json, Router,
+};
+use chrono::{Duration, Utc};
+use molian_proto::{ApprovalStatus, ServerMode, UserRole};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::SqlitePool;
+use tower_http::cors::CorsLayer;
+
+use crate::{
+    auth::{hash_code, hash_password, sign_jwt, verify_jwt, verify_password, Claims, RateLimiter},
+    db::{allocate_virtual_ip, load_settings, set_setting, write_audit, SystemSettings},
+    email::send_verification_email,
+    signaling::{handle_signaling_socket, SignalingHub},
+    ui::static_handler,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: SqlitePool,
+    pub hub: Arc<SignalingHub>,
+    pub limiter: Arc<RateLimiter>,
+    pub jwt_secret: String,
+    pub forced_mode: ServerMode,
+    pub setup_token: String,
+}
+
+type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
+    (status, Json(json!({ "error": msg.into() })))
+}
+
+fn extract_claims(state: &AppState, headers: &HeaderMap) -> Result<Claims, (StatusCode, Json<serde_json::Value>)> {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+        .unwrap_or("");
+    if token.is_empty() {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "缺少登录凭证"));
+    }
+    verify_jwt(&state.jwt_secret, token)
+        .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "登录凭证无效或已过期"))
+}
+
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Claims, (StatusCode, Json<serde_json::Value>)> {
+    let claims = extract_claims(state, headers)?;
+    if claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "需要管理员权限"));
+    }
+    Ok(claims)
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/public/info", get(public_info))
+        .route("/api/setup", post(setup_admin))
+        .route("/api/auth/send-code", post(send_code))
+        .route("/api/auth/register", post(register))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/me", get(me))
+        .route("/api/dashboard/stats", get(dashboard_stats))
+        .route("/api/admin/settings", get(get_admin_settings).put(update_admin_settings))
+        .route("/api/admin/settings/test-smtp", post(test_smtp))
+        .route("/api/admin/users", get(list_users))
+        .route("/api/admin/audit-logs", get(list_audit_logs))
+        .route("/api/networks", get(list_networks).post(create_network))
+        .route("/api/networks/{id}", patch(update_network))
+        .route("/api/networks/{id}/invites", post(create_invite))
+        .route("/api/invites/accept", post(accept_invite))
+        .route("/api/devices", get(list_devices).post(register_device))
+        .route("/api/devices/{id}/approve", post(approve_device))
+        .route("/api/devices/{id}/ip", patch(update_device_ip))
+        .route("/api/devices/{id}/routes", post(add_subnet_route))
+        .route("/ws/signaling", get(ws_signaling))
+        .fallback(static_handler)
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn health() -> impl IntoResponse {
+    Json(json!({ "status": "ok", "service": "molian-server" }))
+}
+
+async fn public_info(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let settings = load_settings(&state.pool, state.forced_mode)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((0,));
+    Ok(Json(json!({
+        "name": "墨连 (MoLian)",
+        "server_mode": state.forced_mode.as_str(),
+        "relay_allowed": state.forced_mode.relay_allowed(settings.allow_relay),
+        "allow_register": settings.allow_register,
+        "require_email_verify": settings.require_email_verify,
+        "needs_setup": user_count.0 == 0,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetupReq {
+    setup_token: String,
+    email: String,
+    username: String,
+    password: String,
+}
+
+async fn setup_admin(State(state): State<AppState>, Json(req): Json<SetupReq>) -> ApiResult<serde_json::Value> {
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((0,));
+    if count.0 > 0 {
+        return Err(err_resp(StatusCode::CONFLICT, "服务端已完成初始化"));
+    }
+    if req.setup_token.trim() != state.setup_token {
+        return Err(err_resp(StatusCode::FORBIDDEN, "初始化 Token 不正确，请查看服务端启动日志"));
+    }
+    if req.password.len() < 8 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "管理员密码长度至少 8 位"));
+    }
+
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let pw_hash = hash_password(&req.password)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO users (id, email, username, password_hash, role, status, created_at)
+         VALUES (?, ?, ?, ?, 'admin', 'active', ?)",
+    )
+    .bind(&user_id)
+    .bind(req.email.trim().to_ascii_lowercase())
+    .bind(req.username.trim())
+    .bind(pw_hash)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let net_id = uuid::Uuid::new_v4().to_string();
+    let _ = sqlx::query(
+        "INSERT INTO networks (id, owner_id, name, cidr, require_approval, allow_relay, created_at)
+         VALUES (?, ?, '默认网络', '10.144.0.0/24', 1, 1, ?)",
+    )
+    .bind(&net_id)
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+
+    write_audit(&state.pool, Some(&user_id), "setup_admin", &req.email, "").await;
+    let token = sign_jwt(&state.jwt_secret, &user_id, &req.email, &req.username, "admin")
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "token": token, "user_id": user_id, "role": "admin" })))
+}
+
+#[derive(Deserialize)]
+struct SendCodeReq {
+    email: String,
+    purpose: Option<String>,
+}
+
+async fn send_code(State(state): State<AppState>, Json(req): Json<SendCodeReq>) -> ApiResult<serde_json::Value> {
+    let email = req.email.trim().to_ascii_lowercase();
+    if !state.limiter.check(&format!("email:{}", email), 3, 600) {
+        return Err(err_resp(StatusCode::TOO_MANY_REQUESTS, "验证码发送过于频繁，请稍后再试"));
+    }
+    let settings = load_settings(&state.pool, state.forced_mode)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let code: u32 = rand::thread_rng().gen_range(100000..999999);
+    let code_str = code.to_string();
+    let purpose = req.purpose.unwrap_or_else(|| "register".to_string());
+    let now = Utc::now();
+    let expires = now + Duration::minutes(10);
+
+    sqlx::query(
+        "INSERT INTO email_codes (id, email, code_hash, purpose, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&email)
+    .bind(hash_code(&code_str))
+    .bind(&purpose)
+    .bind(expires.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    send_verification_email(&settings, &email, &code_str, &purpose)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("邮件发送失败: {}", e)))?;
+
+    Ok(Json(json!({ "ok": true, "message": "验证码已发送，10 分钟内有效" })))
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    email: String,
+    username: String,
+    password: String,
+    code: Option<String>,
+}
+
+async fn register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> ApiResult<serde_json::Value> {
+    let email = req.email.trim().to_ascii_lowercase();
+    if !state.limiter.check(&format!("reg:{}", email), 10, 600) {
+        return Err(err_resp(StatusCode::TOO_MANY_REQUESTS, "请求过于频繁"));
+    }
+    let settings = load_settings(&state.pool, state.forced_mode)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !settings.allow_register {
+        return Err(err_resp(StatusCode::FORBIDDEN, "当前服务端已关闭开放注册"));
+    }
+    if req.password.len() < 8 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "密码长度至少 8 位"));
+    }
+    if settings.require_email_verify {
+        let code = req.code.unwrap_or_default();
+        if code.trim().is_empty() {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "请输入邮箱验证码"));
+        }
+        let hashed = hash_code(&code);
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, expires_at FROM email_codes
+             WHERE email = ? AND code_hash = ? AND purpose = 'register' AND used_at IS NULL
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&email)
+        .bind(&hashed)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+
+        let Some((code_id, expires_at)) = row else {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "验证码错误"));
+        };
+        if chrono::DateTime::parse_from_rfc3339(&expires_at)
+            .map(|dt| dt < Utc::now())
+            .unwrap_or(true)
+        {
+            return Err(err_resp(StatusCode::BAD_REQUEST, "验证码已过期"));
+        }
+        let _ = sqlx::query("UPDATE email_codes SET used_at = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
+            .bind(code_id)
+            .execute(&state.pool)
+            .await;
+    }
+
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let pw_hash = hash_password(&req.password)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO users (id, email, username, password_hash, role, status, created_at)
+         VALUES (?, ?, ?, ?, 'user', 'active', ?)",
+    )
+    .bind(&user_id)
+    .bind(&email)
+    .bind(req.username.trim())
+    .bind(pw_hash)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("注册失败（邮箱或用户名已存在）: {}", e)))?;
+
+    let net_id = uuid::Uuid::new_v4().to_string();
+    let _ = sqlx::query(
+        "INSERT INTO networks (id, owner_id, name, cidr, require_approval, allow_relay, created_at)
+         VALUES (?, ?, '我的默认网络', ?, 1, 1, ?)",
+    )
+    .bind(&net_id)
+    .bind(&user_id)
+    .bind(&settings.default_network_cidr)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+
+    let token = sign_jwt(&state.jwt_secret, &user_id, &email, req.username.trim(), "user")
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    write_audit(&state.pool, Some(&user_id), "register", &email, "").await;
+    Ok(Json(json!({ "token": token, "user_id": user_id, "role": "user" })))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    account: String,
+    password: String,
+}
+
+async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> ApiResult<serde_json::Value> {
+    let key = req.account.trim().to_ascii_lowercase();
+    if !state.limiter.check(&format!("login:{}", key), 20, 300) {
+        return Err(err_resp(StatusCode::TOO_MANY_REQUESTS, "登录尝试过于频繁"));
+    }
+    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, email, username, password_hash, role, status FROM users
+         WHERE lower(email) = ? OR lower(username) = ?",
+    )
+    .bind(&key)
+    .bind(&key)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((id, email, username, pw_hash, role, status)) = row else {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "账号或密码错误"));
+    };
+    if status != "active" {
+        return Err(err_resp(StatusCode::FORBIDDEN, "账号已被禁用"));
+    }
+    if !verify_password(&req.password, &pw_hash) {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "账号或密码错误"));
+    }
+
+    let token = sign_jwt(&state.jwt_secret, &id, &email, &username, &role)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "token": token,
+        "user": { "id": id, "email": email, "username": username, "role": role }
+    })))
+}
+
+async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    Ok(Json(json!({
+        "id": claims.sub,
+        "email": claims.email,
+        "username": claims.username,
+        "role": claims.role,
+    })))
+}
+
+async fn dashboard_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<serde_json::Value> {
+    let _claims = extract_claims(&state, &headers)?;
+    let total_users: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((0,));
+    let total_networks: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM networks")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((0,));
+    let total_devices: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM devices")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or((0,));
+    let pending_devices: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM devices WHERE approval_status = 'pending'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or((0,));
+    let relay_bytes: (i64,) =
+        sqlx::query_as("SELECT COALESCE(SUM(bytes_tx + bytes_rx), 0) FROM relay_stats")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or((0,));
+    let online_devices = state.hub.online_count().await;
+    let nat_dist = state.hub.online_nat_distribution().await;
+    let settings = load_settings(&state.pool, state.forced_mode)
+        .await
+        .unwrap_or_default();
+
+    Ok(Json(json!({
+        "server_mode": state.forced_mode.as_str(),
+        "relay_allowed": state.forced_mode.relay_allowed(settings.allow_relay),
+        "total_users": total_users.0,
+        "total_networks": total_networks.0,
+        "total_devices": total_devices.0,
+        "pending_devices": pending_devices.0,
+        "online_devices": online_devices,
+        "relay_bytes_total": relay_bytes.0,
+        "nat_distribution": nat_dist,
+    })))
+}
+
+async fn get_admin_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<SystemSettings> {
+    let _admin = require_admin(&state, &headers)?;
+    let mut s = load_settings(&state.pool, state.forced_mode)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !s.smtp_password.is_empty() {
+        s.smtp_password = "********".to_string();
+    }
+    Ok(Json(s))
+}
+
+async fn update_admin_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SystemSettings>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let allow_relay = state.forced_mode.relay_allowed(req.allow_relay);
+    let pairs = [
+        ("allow_relay", if allow_relay { "true" } else { "false" }.to_string()),
+        ("allow_register", if req.allow_register { "true" } else { "false" }.to_string()),
+        ("require_email_verify", if req.require_email_verify { "true" } else { "false" }.to_string()),
+        ("default_network_cidr", req.default_network_cidr),
+        ("relay_rate_limit_kbps", req.relay_rate_limit_kbps.to_string()),
+        ("smtp_host", req.smtp_host),
+        ("smtp_port", req.smtp_port.to_string()),
+        ("smtp_username", req.smtp_username),
+        ("smtp_from", req.smtp_from),
+        ("smtp_tls", if req.smtp_tls { "true" } else { "false" }.to_string()),
+    ];
+    for (k, v) in pairs {
+        set_setting(&state.pool, k, &v)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    if req.smtp_password != "********" && !req.smtp_password.is_empty() {
+        let _ = set_setting(&state.pool, "smtp_password", &req.smtp_password).await;
+    }
+    write_audit(&state.pool, Some(&admin.sub), "update_settings", "system", "").await;
+    Ok(Json(json!({ "ok": true, "effective_allow_relay": allow_relay })))
+}
+
+#[derive(Deserialize)]
+struct TestSmtpReq {
+    to_email: String,
+}
+
+async fn test_smtp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestSmtpReq>,
+) -> ApiResult<serde_json::Value> {
+    let _admin = require_admin(&state, &headers)?;
+    let settings = load_settings(&state.pool, state.forced_mode)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    send_verification_email(&settings, &req.to_email, "000000", "test")
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Serialize)]
+struct UserDto {
+    id: String,
+    email: String,
+    username: String,
+    role: String,
+    status: String,
+    created_at: String,
+}
+
+async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Vec<UserDto>> {
+    let _admin = require_admin(&state, &headers)?;
+    let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, email, username, role, status, created_at FROM users ORDER BY created_at DESC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, email, username, role, status, created_at)| UserDto {
+                id,
+                email,
+                username,
+                role,
+                status,
+                created_at,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Serialize)]
+struct AuditLogDto {
+    id: String,
+    actor_id: Option<String>,
+    action: String,
+    target: String,
+    created_at: String,
+}
+
+async fn list_audit_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<AuditLogDto>> {
+    let _admin = require_admin(&state, &headers)?;
+    let rows: Vec<(String, Option<String>, String, String, String)> = sqlx::query_as(
+        "SELECT id, actor_id, action, target, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 200",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, actor_id, action, target, created_at)| AuditLogDto {
+                id,
+                actor_id,
+                action,
+                target,
+                created_at,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Serialize)]
+struct NetworkDto {
+    id: String,
+    owner_id: String,
+    name: String,
+    cidr: String,
+    require_approval: bool,
+    allow_relay: bool,
+    created_at: String,
+}
+
+async fn list_networks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<NetworkDto>> {
+    let claims = extract_claims(&state, &headers)?;
+    let rows: Vec<(String, String, String, String, i64, i64, String)> =
+        if claims.user_role() == UserRole::Admin {
+            sqlx::query_as(
+                "SELECT id, owner_id, name, cidr, require_approval, allow_relay, created_at FROM networks ORDER BY created_at DESC",
+            )
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+        } else {
+            sqlx::query_as(
+                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.require_approval, n.allow_relay, n.created_at
+                 FROM networks n LEFT JOIN network_members m ON m.network_id = n.id
+                 WHERE n.owner_id = ? OR m.user_id = ? ORDER BY n.created_at DESC",
+            )
+            .bind(&claims.sub)
+            .bind(&claims.sub)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+        };
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, owner_id, name, cidr, req_app, relay, created_at)| NetworkDto {
+                id,
+                owner_id,
+                name,
+                cidr,
+                require_approval: req_app != 0,
+                allow_relay: relay != 0,
+                created_at,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateNetworkReq {
+    name: String,
+    cidr: Option<String>,
+    require_approval: Option<bool>,
+    allow_relay: Option<bool>,
+}
+
+async fn create_network(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateNetworkReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let cidr = req.cidr.unwrap_or_else(|| "10.144.0.0/24".to_string());
+    let require_approval = if req.require_approval.unwrap_or(true) { 1 } else { 0 };
+    let allow_relay = if req.allow_relay.unwrap_or(true) { 1 } else { 0 };
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO networks (id, owner_id, name, cidr, require_approval, allow_relay, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&claims.sub)
+    .bind(req.name.trim())
+    .bind(&cidr)
+    .bind(require_approval)
+    .bind(allow_relay)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    Ok(Json(json!({ "id": id, "cidr": cidr })))
+}
+
+#[derive(Deserialize)]
+struct UpdateNetworkReq {
+    name: Option<String>,
+    require_approval: Option<bool>,
+    allow_relay: Option<bool>,
+}
+
+async fn update_network(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateNetworkReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let row: Option<(String, String, i64, i64)> =
+        sqlx::query_as("SELECT owner_id, name, require_approval, allow_relay FROM networks WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((owner_id, cur_name, cur_app, cur_relay)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "网络不存在"));
+    };
+    if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "无权修改该网络"));
+    }
+    let name = req.name.unwrap_or(cur_name);
+    let app = req.require_approval.map(|b| if b { 1 } else { 0 }).unwrap_or(cur_app);
+    let relay = req.allow_relay.map(|b| if b { 1 } else { 0 }).unwrap_or(cur_relay);
+    sqlx::query("UPDATE networks SET name = ?, require_approval = ?, allow_relay = ? WHERE id = ?")
+        .bind(name)
+        .bind(app)
+        .bind(relay)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn create_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(network_id): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let token = format!("ml_{}", uuid::Uuid::new_v4().simple());
+    let now = Utc::now();
+    let expires = now + Duration::days(7);
+    sqlx::query(
+        "INSERT INTO invite_tokens (id, network_id, token, max_uses, used_count, expires_at, created_by, created_at)
+         VALUES (?, ?, ?, 10, 0, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&network_id)
+    .bind(&token)
+    .bind(expires.to_rfc3339())
+    .bind(&claims.sub)
+    .bind(now.to_rfc3339())
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "token": token, "expires_at": expires.to_rfc3339() })))
+}
+
+#[derive(Deserialize)]
+struct AcceptInviteReq {
+    token: String,
+}
+
+async fn accept_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AcceptInviteReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let row: Option<(String, String, i64, i64, String, String)> = sqlx::query_as(
+        "SELECT id, network_id, max_uses, used_count, expires_at, created_by FROM invite_tokens WHERE token = ?",
+    )
+    .bind(req.token.trim())
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((inv_id, net_id, max_uses, used_count, expires_at, created_by)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "邀请码无效"));
+    };
+    if used_count >= max_uses {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "邀请码已达使用上限"));
+    }
+    if chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .map(|dt| dt < Utc::now())
+        .unwrap_or(true)
+    {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "邀请码已过期"));
+    }
+    let now = Utc::now().to_rfc3339();
+    let _ = sqlx::query(
+        "INSERT OR IGNORE INTO network_members (network_id, user_id, role, invited_by, joined_at)
+         VALUES (?, ?, 'member', ?, ?)",
+    )
+    .bind(&net_id)
+    .bind(&claims.sub)
+    .bind(&created_by)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    let _ = sqlx::query("UPDATE invite_tokens SET used_count = used_count + 1 WHERE id = ?")
+        .bind(&inv_id)
+        .execute(&state.pool)
+        .await;
+    Ok(Json(json!({ "ok": true, "network_id": net_id })))
+}
+
+#[derive(Serialize)]
+struct DeviceDto {
+    id: String,
+    short_id: u64,
+    user_id: String,
+    network_id: String,
+    name: String,
+    os: String,
+    arch: String,
+    virtual_ip: String,
+    is_fixed_ip: bool,
+    approval_status: String,
+    last_nat_type: String,
+    online: bool,
+    last_seen_at: Option<String>,
+    created_at: String,
+}
+
+async fn list_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<DeviceDto>> {
+    let claims = extract_claims(&state, &headers)?;
+    let rows: Vec<(String, i64, String, String, String, String, String, String, i64, String, String, Option<String>, String)> =
+        if claims.user_role() == UserRole::Admin {
+            sqlx::query_as(
+                "SELECT id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at
+                 FROM devices ORDER BY created_at DESC",
+            )
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+        } else {
+            sqlx::query_as(
+                "SELECT id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at
+                 FROM devices WHERE user_id = ? ORDER BY created_at DESC",
+            )
+            .bind(&claims.sub)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+        };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at) in rows {
+        let online = state.hub.is_online(&id).await;
+        out.push(DeviceDto {
+            id,
+            short_id: short_id as u64,
+            user_id,
+            network_id,
+            name,
+            os,
+            arch,
+            virtual_ip,
+            is_fixed_ip: is_fixed_ip != 0,
+            approval_status,
+            last_nat_type,
+            online,
+            last_seen_at,
+            created_at,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct RegisterDeviceReq {
+    network_id: String,
+    name: String,
+    os: Option<String>,
+    arch: Option<String>,
+    public_key: String,
+}
+
+async fn register_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterDeviceReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let net_row: Option<(String, i64)> =
+        sqlx::query_as("SELECT cidr, require_approval FROM networks WHERE id = ?")
+            .bind(&req.network_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((cidr, require_approval)) = net_row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "目标网络不存在"));
+    };
+
+    let virtual_ip = allocate_virtual_ip(&state.pool, &req.network_id, &cidr)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let short_id: i64 = rand::thread_rng().gen_range(100_000..i32::MAX as i64);
+    let approval = if require_approval != 0 && claims.user_role() != UserRole::Admin {
+        ApprovalStatus::Pending
+    } else {
+        ApprovalStatus::Approved
+    };
+    let now = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "INSERT INTO devices (id, short_id, user_id, network_id, name, os, arch, public_key, virtual_ip, is_fixed_ip, approval_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+    )
+    .bind(&id)
+    .bind(short_id)
+    .bind(&claims.sub)
+    .bind(&req.network_id)
+    .bind(req.name.trim())
+    .bind(req.os.unwrap_or_default())
+    .bind(req.arch.unwrap_or_default())
+    .bind(req.public_key.trim())
+    .bind(&virtual_ip)
+    .bind(approval.as_str())
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    write_audit(&state.pool, Some(&claims.sub), "register_device", &id, "").await;
+    Ok(Json(json!({
+        "id": id,
+        "short_id": short_id,
+        "virtual_ip": virtual_ip,
+        "approval_status": approval.as_str(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ApproveReq {
+    status: String,
+}
+
+async fn approve_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let status = ApprovalStatus::parse(&req.status);
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT d.user_id, n.owner_id FROM devices d JOIN networks n ON n.id = d.network_id WHERE d.id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((_, owner_id)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "设备不存在"));
+    };
+    if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "仅网络所有者或管理员可审批设备"));
+    }
+    sqlx::query("UPDATE devices SET approval_status = ? WHERE id = ?")
+        .bind(status.as_str())
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    write_audit(&state.pool, Some(&claims.sub), "approve_device", &format!("{}:{}", id, status.as_str()), "").await;
+    Ok(Json(json!({ "ok": true, "status": status.as_str() })))
+}
+
+#[derive(Deserialize)]
+struct UpdateIpReq {
+    virtual_ip: String,
+    is_fixed_ip: Option<bool>,
+}
+
+async fn update_device_ip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIpReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    if claims.user_role() != UserRole::Admin {
+        let own: Option<(String,)> = sqlx::query_as(
+            "SELECT n.owner_id FROM devices d JOIN networks n ON n.id = d.network_id WHERE d.id = ?",
+        )
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+        if own.map(|r| r.0) != Some(claims.sub.clone()) {
+            return Err(err_resp(StatusCode::FORBIDDEN, "无权修改虚拟 IP"));
+        }
+    }
+    let fixed = if req.is_fixed_ip.unwrap_or(true) { 1 } else { 0 };
+    sqlx::query("UPDATE devices SET virtual_ip = ?, is_fixed_ip = ? WHERE id = ?")
+        .bind(req.virtual_ip.trim())
+        .bind(fixed)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("虚拟 IP 冲突或无效: {}", e)))?;
+    Ok(Json(json!({ "ok": true, "virtual_ip": req.virtual_ip.trim(), "is_fixed_ip": fixed != 0 })))
+}
+
+#[derive(Deserialize)]
+struct AddRouteReq {
+    cidr: String,
+}
+
+async fn add_subnet_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(req): Json<AddRouteReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT network_id, user_id FROM devices WHERE id = ?")
+            .bind(&device_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((network_id, user_id)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "设备不存在"));
+    };
+    if user_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "无权为该设备申报路由"));
+    }
+    let approved = if claims.user_role() == UserRole::Admin { 1 } else { 0 };
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO subnet_routes (id, device_id, network_id, cidr, enabled, approved, created_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&device_id)
+    .bind(&network_id)
+    .bind(req.cidr.trim())
+    .bind(approved)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "id": id, "approved": approved != 0 })))
+}
+
+async fn ws_signaling(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| {
+        handle_signaling_socket(
+            socket,
+            state.hub,
+            state.pool,
+            state.jwt_secret,
+            state.forced_mode,
+        )
+    })
+}
