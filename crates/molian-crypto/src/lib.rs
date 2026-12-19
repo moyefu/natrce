@@ -175,6 +175,47 @@ impl SessionCipher {
     }
 }
 
+/// 使用机器派生密钥加密任意字节（用于本地配置文件防拷贝、防明文泄露）
+pub fn seal_with_key(key: &[u8; 32], plaintext: &[u8]) -> Result<String, CryptoError> {
+    use rand::RngCore;
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| CryptoError::EncryptFailed)?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(format!("MLENC1:{}", B64.encode(out)))
+}
+
+/// 解密由 `seal_with_key` 生成的密文（密钥不匹配或内容被篡改时返回 DecryptFailed）
+pub fn open_with_key(key: &[u8; 32], envelope: &str) -> Result<Vec<u8>, CryptoError> {
+    let encoded = envelope
+        .trim()
+        .strip_prefix("MLENC1:")
+        .ok_or(CryptoError::DecryptFailed)?;
+    let raw = B64
+        .decode(encoded)
+        .map_err(|_| CryptoError::InvalidBase64)?;
+    if raw.len() < 12 + 16 {
+        return Err(CryptoError::DecryptFailed);
+    }
+    let (nonce_bytes, ct) = raw.split_at(12);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .decrypt(nonce, ct)
+        .map_err(|_| CryptoError::DecryptFailed)
+}
+
+/// 根据机器指纹材料派生 256-bit 加密密钥
+pub fn derive_machine_key(fingerprint: &str) -> [u8; 32] {
+    blake3::derive_key("molian-v1-local-config-machine-bind", fingerprint.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +242,16 @@ mod tests {
         let _ = nonce2;
         let bad = bob.decrypt(99, &tampered, &mut bob_replay);
         assert!(matches!(bad, Err(CryptoError::DecryptFailed)));
+    }
+
+    #[test]
+    fn machine_bound_config_encryption() {
+        let key_a = derive_machine_key("win|guid-111|pc-a");
+        let key_b = derive_machine_key("win|guid-222|pc-b");
+        let sealed = seal_with_key(&key_a, b"{\"token\":\"secret\"}").expect("seal");
+        assert!(sealed.starts_with("MLENC1:"));
+        let opened = open_with_key(&key_a, &sealed).expect("open on same machine");
+        assert_eq!(opened, b"{\"token\":\"secret\"}");
+        assert!(open_with_key(&key_b, &sealed).is_err());
     }
 }
