@@ -10,7 +10,6 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::auth::verify_jwt;
-use crate::db::load_settings;
 use molian_proto::ServerMode;
 
 #[derive(Clone)]
@@ -275,15 +274,14 @@ pub async fn handle_signaling_socket(
                 };
 
                 let peers = hub.peers_in_network(&network_id, &dev_id).await;
-                let settings = load_settings(&pool, forced_mode).await.unwrap_or_default();
                 let net_relay: Option<(i64,)> =
                     sqlx::query_as("SELECT allow_relay FROM networks WHERE id = ?")
                         .bind(&network_id)
                         .fetch_optional(&pool)
                         .await
                         .unwrap_or(None);
-                let relay_enabled = forced_mode.relay_allowed(settings.allow_relay)
-                    && net_relay.map(|r| r.0 != 0).unwrap_or(false);
+                // 中转权限由房间级 allow_relay 决定：public 模式新房默认 0，管理员可按房间单独开启白名单中转
+                let relay_enabled = net_relay.map(|r| r.0 != 0).unwrap_or(false);
 
                 let welcome = serde_json::to_string(&ServerSignal::Welcome {
                     device_id: dev_id.clone(),
@@ -377,20 +375,18 @@ pub async fn handle_signaling_socket(
                 else {
                     continue;
                 };
-                let settings = load_settings(&pool, forced_mode).await.unwrap_or_default();
                 let net_relay: Option<(i64,)> =
                     sqlx::query_as("SELECT allow_relay FROM networks WHERE id = ?")
                         .bind(net_id)
                         .fetch_optional(&pool)
                         .await
                         .unwrap_or(None);
-                let allowed = forced_mode.relay_allowed(settings.allow_relay)
-                    && net_relay.map(|r| r.0 != 0).unwrap_or(false);
+                let allowed = net_relay.map(|r| r.0 != 0).unwrap_or(false);
 
                 if !allowed {
                     let msg = serde_json::to_string(&ServerSignal::Error {
                         code: "relay_disabled".to_string(),
-                        message: "当前服务器处于纯 P2P 模式或已关闭辅助中转".to_string(),
+                        message: "当前房间未开启辅助中转，仅支持 P2P 直连".to_string(),
                     })
                     .unwrap_or_default();
                     let _ = tx.send(msg);

@@ -265,6 +265,20 @@ async function deleteRoom(room) {
   }
 }
 
+async function toggleRoomRelay(room) {
+  const next = !room.allow_relay
+  try {
+    await api(`/api/admin/rooms/${room.id}/relay`, {
+      method: 'PATCH',
+      body: JSON.stringify({ allow_relay: next }),
+    })
+    room.allow_relay = next
+    notify(next ? `已为房间 ${room.room_code} 开启辅助中转` : `已关闭房间 ${room.room_code} 辅助中转`)
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
 async function saveSettings() {
   try {
     await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify(settings.value) })
@@ -628,11 +642,14 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Active Rooms Monitor (Read-only + Delete) -->
+        <!-- Active Rooms Monitor (Per-room Relay Toggle + Delete) -->
         <div v-if="tab === 'rooms'" class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div class="border-b border-slate-200 bg-slate-50/60 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
+            新房间默认中转策略由启动参数 <code class="font-mono font-semibold">--mode {{ pubInfo.server_mode }}</code> 决定（public 默认关 / self_hosted 默认开）；管理员可在此为单个房间单独开关辅助中转。
+          </div>
           <table class="w-full text-left text-sm">
             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">6 位房间号</th><th class="px-4 py-3">子网 CIDR</th><th class="px-4 py-3">密码</th><th class="px-4 py-3">创建时间</th><th class="px-4 py-3">操作</th></tr>
+              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">6 位房间号</th><th class="px-4 py-3">子网 CIDR</th><th class="px-4 py-3">密码</th><th class="px-4 py-3">打洞失败辅助中转</th><th class="px-4 py-3">操作</th></tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
               <tr v-for="r in rooms" :key="r.id">
@@ -640,7 +657,15 @@ onMounted(async () => {
                 <td class="px-4 py-3 font-mono font-bold text-indigo-600">{{ r.room_code || '-' }}</td>
                 <td class="px-4 py-3 font-mono text-xs">{{ r.cidr }}</td>
                 <td class="px-4 py-3 text-xs">{{ r.has_pin ? '已设密码' : '无密码' }}</td>
-                <td class="px-4 py-3 font-mono text-xs text-slate-500">{{ r.created_at }}</td>
+                <td class="px-4 py-3">
+                  <button
+                    @click="toggleRoomRelay(r)"
+                    class="rounded-full px-3 py-1 text-xs font-medium transition"
+                    :class="r.allow_relay ? 'bg-indigo-600 text-white hover:bg-indigo-700' : 'bg-slate-100 text-slate-500 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-400'"
+                  >
+                    {{ r.allow_relay ? '已开启中转' : '纯 P2P（点击开启）' }}
+                  </button>
+                </td>
                 <td class="px-4 py-3">
                   <button @click="deleteRoom(r)" class="flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-xs text-rose-700 hover:bg-rose-100 dark:bg-rose-950 dark:text-rose-300">
                     <Trash2 class="h-3.5 w-3.5" /> 删除房间
@@ -708,14 +733,10 @@ onMounted(async () => {
         <!-- Settings -->
         <div v-if="tab === 'settings'" class="max-w-3xl space-y-5">
           <div class="rounded-2xl border border-slate-200 bg-white p-6 space-y-4 dark:border-slate-800 dark:bg-slate-900">
-            <h3 class="font-semibold">运行策略与中转开关</h3>
-            <label class="flex items-center justify-between text-sm">
-              <div>
-                <div class="font-medium">打洞失败辅助中转</div>
-                <div class="text-xs text-slate-500">{{ isPublic ? '当前为公共模式 (natrce.moyefu.cn)，系统强制禁用中转，仅 P2P 直连可用' : '自建模式下可开启，中转仍保持 X25519+ChaCha20-Poly1305 端到端加密' }}</div>
-              </div>
-              <input type="checkbox" v-model="settings.allow_relay" :disabled="isPublic" class="h-4 w-4 accent-indigo-600" />
-            </label>
+            <h3 class="font-semibold">注册策略与默认参数</h3>
+            <div class="rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+              「打洞失败辅助中转」已移至 <strong>「活跃房间监控」</strong> 按房间独立开关（新房间默认状态由启动参数 <code class="font-mono font-semibold">--mode {{ pubInfo.server_mode }}</code> 决定：<code>public</code> 默认关 / <code>self_hosted</code> 默认开）。
+            </div>
             <label class="flex items-center justify-between text-sm"><span>允许开放注册</span><input type="checkbox" v-model="settings.allow_register" class="h-4 w-4 accent-indigo-600" /></label>
             <label class="flex items-center justify-between text-sm"><span>注册强制验证邮箱验证码</span><input type="checkbox" v-model="settings.require_email_verify" class="h-4 w-4 accent-indigo-600" /></label>
             <div class="grid gap-3 sm:grid-cols-2">

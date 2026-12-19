@@ -79,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/settings/test-smtp", post(test_smtp))
         .route("/api/admin/users", get(list_users))
         .route("/api/admin/rooms/{id}", delete(admin_delete_room))
+        .route("/api/admin/rooms/{id}/relay", patch(admin_toggle_room_relay))
         .route("/api/admin/audit-logs", get(list_audit_logs))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/networks/{id}", patch(update_network))
@@ -518,6 +519,39 @@ async fn admin_delete_room(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct ToggleRelayReq {
+    allow_relay: bool,
+}
+
+async fn admin_toggle_room_relay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleRelayReq>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let val = if req.allow_relay { 1 } else { 0 };
+    let res = sqlx::query("UPDATE networks SET allow_relay = ? WHERE id = ?")
+        .bind(val)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(err_resp(StatusCode::NOT_FOUND, "房间不存在"));
+    }
+    write_audit(
+        &state.pool,
+        Some(&admin.sub),
+        "admin_toggle_room_relay",
+        &format!("{}:{}", id, req.allow_relay),
+        "",
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "allow_relay": req.allow_relay })))
+}
+
 #[derive(Serialize)]
 struct AuditLogDto {
     id: String,
@@ -646,7 +680,9 @@ async fn create_network(
     let id = uuid::Uuid::new_v4().to_string();
     let cidr = req.cidr.unwrap_or_else(|| "10.144.0.0/24".to_string());
     let require_approval = if req.require_approval.unwrap_or(false) { 1 } else { 0 };
-    let allow_relay = if req.allow_relay.unwrap_or(true) { 1 } else { 0 };
+    // 启动参数 --mode 决定新房间默认是否开启中转：public 默认关闭(0)，self_hosted 默认开启(1)
+    // 普通用户无法在 public 模式下自行开启中转，仅管理员可在「活跃房间监控」按房间单独放行
+    let allow_relay = if state.forced_mode == ServerMode::SelfHosted { 1 } else { 0 };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO networks (id, owner_id, name, cidr, room_code, room_pin_hash, host_device_id, require_approval, allow_relay, created_at)
@@ -799,7 +835,12 @@ async fn update_network(
     }
     let name = req.name.unwrap_or(cur_name);
     let app = req.require_approval.map(|b| if b { 1 } else { 0 }).unwrap_or(cur_app);
-    let relay = req.allow_relay.map(|b| if b { 1 } else { 0 }).unwrap_or(cur_relay);
+    // 非管理员不可自行修改房间中转开关
+    let relay = if claims.user_role() == UserRole::Admin {
+        req.allow_relay.map(|b| if b { 1 } else { 0 }).unwrap_or(cur_relay)
+    } else {
+        cur_relay
+    };
     sqlx::query("UPDATE networks SET name = ?, require_approval = ?, allow_relay = ? WHERE id = ?")
         .bind(name)
         .bind(app)
