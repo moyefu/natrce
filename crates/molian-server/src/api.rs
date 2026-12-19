@@ -30,6 +30,8 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     pub jwt_secret: String,
     pub forced_mode: ServerMode,
+    pub stun_host: String,
+    pub stun_port: u16,
     pub setup_token: String,
 }
 
@@ -109,6 +111,8 @@ async fn public_info(State(state): State<AppState>) -> ApiResult<serde_json::Val
         "relay_allowed": state.forced_mode.relay_allowed(settings.allow_relay),
         "allow_register": settings.allow_register,
         "require_email_verify": settings.require_email_verify,
+        "stun_host": state.stun_host,
+        "stun_port": state.stun_port,
         "needs_setup": user_count.0 == 0,
     })))
 }

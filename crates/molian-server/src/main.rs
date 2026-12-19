@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod db;
 mod email;
+mod service;
 mod signaling;
 mod stun;
 mod ui;
@@ -18,8 +19,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::api::{build_router, AppState};
 use crate::auth::RateLimiter;
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, ServiceCommand};
 use crate::db::{get_setting, init_pool, set_setting};
+use crate::service::handle_service_command;
 use crate::signaling::SignalingHub;
 use crate::stun::run_stun_server;
 
@@ -30,6 +32,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = ServerConfig::parse();
+    if let Some(ref cmd) = cfg.command {
+        if !matches!(cmd, ServiceCommand::Run) {
+            return handle_service_command(cmd, &cfg);
+        }
+    }
     let forced_mode = cfg.server_mode();
     let pool = init_pool(&cfg.db).await?;
 
@@ -76,6 +83,8 @@ async fn main() -> Result<()> {
         limiter: Arc::new(RateLimiter::default()),
         jwt_secret,
         forced_mode,
+        stun_host: cfg.stun_host.clone(),
+        stun_port: cfg.udp_port,
         setup_token,
     };
 
