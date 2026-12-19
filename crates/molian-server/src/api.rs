@@ -813,22 +813,63 @@ async fn register_device(
     Json(req): Json<RegisterDeviceReq>,
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
-    let net_row: Option<(String, i64)> =
-        sqlx::query_as("SELECT cidr, require_approval FROM networks WHERE id = ?")
+    let net_row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT owner_id, cidr, require_approval FROM networks WHERE id = ?")
             .bind(&req.network_id)
             .fetch_optional(&state.pool)
             .await
             .unwrap_or(None);
-    let Some((cidr, require_approval)) = net_row else {
+    let Some((owner_id, cidr, require_approval)) = net_row else {
         return Err(err_resp(StatusCode::NOT_FOUND, "目标网络不存在"));
     };
+
+    let is_owner = owner_id == claims.sub;
+    let is_admin = claims.user_role() == UserRole::Admin;
+
+    // 幂等识别：同一网络 + 同一用户 + 同一公钥已存在时直接复用，不重复创建设备
+    let existing: Option<(String, i64, String, String)> = sqlx::query_as(
+        "SELECT id, short_id, virtual_ip, approval_status FROM devices
+         WHERE network_id = ? AND user_id = ? AND public_key = ? LIMIT 1",
+    )
+    .bind(&req.network_id)
+    .bind(&claims.sub)
+    .bind(req.public_key.trim())
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    if let Some((id, short_id, virtual_ip, cur_status)) = existing {
+        let mut status = cur_status;
+        if (is_owner || is_admin) && status == "pending" {
+            let _ = sqlx::query("UPDATE devices SET approval_status = 'approved' WHERE id = ?")
+                .bind(&id)
+                .execute(&state.pool)
+                .await;
+            status = "approved".to_string();
+        }
+        let _ = sqlx::query("UPDATE devices SET name = ?, os = ?, arch = ? WHERE id = ?")
+            .bind(req.name.trim())
+            .bind(req.os.unwrap_or_default())
+            .bind(req.arch.unwrap_or_default())
+            .bind(&id)
+            .execute(&state.pool)
+            .await;
+        return Ok(Json(json!({
+            "id": id,
+            "short_id": short_id,
+            "virtual_ip": virtual_ip,
+            "approval_status": status,
+            "reused": true,
+        })));
+    }
 
     let virtual_ip = allocate_virtual_ip(&state.pool, &req.network_id, &cidr)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let id = uuid::Uuid::new_v4().to_string();
     let short_id: i64 = rand::thread_rng().gen_range(100_000..i32::MAX as i64);
-    let approval = if require_approval != 0 && claims.user_role() != UserRole::Admin {
+    // 自己账号的设备自动放行，仅跨账号受邀成员在开启审批时进入 pending
+    let approval = if !is_owner && !is_admin && require_approval != 0 {
         ApprovalStatus::Pending
     } else {
         ApprovalStatus::Approved
@@ -860,6 +901,7 @@ async fn register_device(
         "short_id": short_id,
         "virtual_ip": virtual_ip,
         "approval_status": approval.as_str(),
+        "reused": false,
     })))
 }
 
