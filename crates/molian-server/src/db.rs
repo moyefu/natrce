@@ -170,20 +170,21 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         sqlx::query(sql).execute(pool).await?;
     }
 
-    // 兼容已有 SQLite 数据库：安全补充房间号/密码/房主设备列
+    // 兼容已有 SQLite 数据库：安全补充房间号/密码/房主设备/模式列
     let alter_stmts = [
         "ALTER TABLE networks ADD COLUMN room_code TEXT",
         "ALTER TABLE networks ADD COLUMN room_pin_hash TEXT",
         "ALTER TABLE networks ADD COLUMN host_device_id TEXT",
+        "ALTER TABLE networks ADD COLUMN room_mode TEXT NOT NULL DEFAULT 'port_forward'",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_networks_room_code ON networks(room_code) WHERE room_code IS NOT NULL",
     ];
     for sql in alter_stmts {
         let _ = sqlx::query(sql).execute(pool).await;
     }
 
-    // 为历史上还没有 room_code 的网络补齐 6 位纯数字房间号
+    // 为历史上缺失或不足 8 位的 room_code 升级为固定 8 位纯数字房间号
     let missing: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM networks WHERE room_code IS NULL OR room_code = ''")
+        sqlx::query_as("SELECT id FROM networks WHERE room_code IS NULL OR length(room_code) != 8")
             .fetch_all(pool)
             .await
             .unwrap_or_default();
@@ -199,11 +200,11 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// 生成全局唯一的固定 6 位纯数字房间号 (100000..=999999)
+/// 生成全局唯一的固定 8 位纯数字房间号 (10000000..=99999999)
 pub async fn generate_unique_room_code(pool: &SqlitePool) -> Result<String> {
     use rand::Rng;
-    for _ in 0..50 {
-        let num: u32 = rand::thread_rng().gen_range(100_000..=999_999);
+    for _ in 0..80 {
+        let num: u32 = rand::thread_rng().gen_range(10_000_000..=99_999_999);
         let code = num.to_string();
         let exists: Option<(String,)> =
             sqlx::query_as("SELECT id FROM networks WHERE room_code = ? LIMIT 1")
@@ -214,7 +215,7 @@ pub async fn generate_unique_room_code(pool: &SqlitePool) -> Result<String> {
             return Ok(code);
         }
     }
-    anyhow::bail!("failed to generate unique 6-digit room code")
+    anyhow::bail!("failed to generate unique 8-digit room code")
 }
 
 pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>> {

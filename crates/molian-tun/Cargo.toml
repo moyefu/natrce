@@ -9,3 +9,4 @@ thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
 tokio.workspace = true
+tun-rs = "2.0"

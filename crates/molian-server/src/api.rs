@@ -90,7 +90,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/devices", get(list_devices).post(register_device))
         .route("/api/devices/{id}/approve", post(approve_device))
         .route("/api/devices/{id}/ip", patch(update_device_ip))
-        .route("/api/devices/{id}/routes", post(add_subnet_route))
+        .route("/api/devices/{id}/routes", post(add_subnet_route).delete(clear_subnet_routes))
         .route("/ws/signaling", get(ws_signaling))
         .fallback(static_handler)
         .layer(CorsLayer::permissive())
@@ -592,8 +592,10 @@ struct NetworkDto {
     name: String,
     cidr: String,
     room_code: String,
+    room_mode: String,
     has_pin: bool,
     host_device_id: Option<String>,
+    host_online: bool,
     is_owner: bool,
     require_approval: bool,
     allow_relay: bool,
@@ -605,17 +607,18 @@ async fn list_networks(
     headers: HeaderMap,
 ) -> ApiResult<Vec<NetworkDto>> {
     let claims = extract_claims(&state, &headers)?;
-    let rows: Vec<(String, String, String, String, Option<String>, Option<String>, Option<String>, i64, i64, String)> =
-        if claims.user_role() == UserRole::Admin {
+    let is_admin = claims.user_role() == UserRole::Admin;
+    let rows: Vec<(String, String, String, String, Option<String>, String, Option<String>, Option<String>, i64, i64, String)> =
+        if is_admin {
             sqlx::query_as(
-                "SELECT id, owner_id, name, cidr, room_code, room_pin_hash, host_device_id, require_approval, allow_relay, created_at FROM networks ORDER BY created_at DESC",
+                "SELECT id, owner_id, name, cidr, room_code, room_mode, room_pin_hash, host_device_id, require_approval, allow_relay, created_at FROM networks ORDER BY created_at DESC",
             )
             .fetch_all(&state.pool)
             .await
             .unwrap_or_default()
         } else {
             sqlx::query_as(
-                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.room_code, n.room_pin_hash, n.host_device_id, n.require_approval, n.allow_relay, n.created_at
+                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.room_code, n.room_mode, n.room_pin_hash, n.host_device_id, n.require_approval, n.allow_relay, n.created_at
                  FROM networks n LEFT JOIN network_members m ON m.network_id = n.id
                  WHERE n.owner_id = ? OR m.user_id = ? ORDER BY n.created_at DESC",
             )
@@ -626,33 +629,44 @@ async fn list_networks(
             .unwrap_or_default()
         };
 
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, owner_id, name, cidr, room_code, pin_hash, host_device_id, req_app, relay, created_at)| NetworkDto {
-                is_owner: owner_id == claims.sub,
-                id,
-                owner_id,
-                name,
-                cidr,
-                room_code: room_code.unwrap_or_default(),
-                has_pin: pin_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
-                host_device_id,
-                require_approval: req_app != 0,
-                allow_relay: relay != 0,
-                created_at,
-            })
-            .collect(),
-    ))
+    let mut out = Vec::new();
+    for (id, owner_id, name, cidr, room_code, room_mode, pin_hash, host_device_id, req_app, relay, created_at) in rows {
+        let host_online = if let Some(ref hdev) = host_device_id {
+            state.hub.is_online(hdev).await
+        } else {
+            !state.hub.peers_in_network(&id, "").await.is_empty()
+        };
+        // 普通客户端列表仅显示房主当前在线的房间；管理员监控可见全部
+        if !is_admin && !host_online {
+            continue;
+        }
+        out.push(NetworkDto {
+            is_owner: owner_id == claims.sub,
+            id,
+            owner_id,
+            name,
+            cidr,
+            room_code: room_code.unwrap_or_default(),
+            room_mode,
+            has_pin: pin_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            host_device_id,
+            host_online,
+            require_approval: req_app != 0,
+            allow_relay: relay != 0,
+            created_at,
+        });
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
 struct CreateNetworkReq {
     name: String,
     cidr: Option<String>,
+    room_mode: Option<String>,
     room_pin: Option<String>,
     host_device_id: Option<String>,
     require_approval: Option<bool>,
-    allow_relay: Option<bool>,
 }
 
 fn validate_pin(pin: &Option<String>) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
@@ -674,25 +688,72 @@ async fn create_network(
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
     let pin_hash = validate_pin(&req.room_pin)?;
+    let room_mode = match req.room_mode.as_deref().unwrap_or("port_forward") {
+        "subnet" => "subnet",
+        _ => "port_forward",
+    };
+    let cidr = req.cidr.unwrap_or_else(|| "10.144.0.0/24".to_string());
+    let require_approval = if req.require_approval.unwrap_or(false) { 1 } else { 0 };
+
+    // 一人一房：同一账号已存在房间时直接复用其固定 8 位房间号，更新名称/模式/密码
+    let existing: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, room_code FROM networks WHERE owner_id = ? ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(&claims.sub)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    if let Some((id, maybe_code)) = existing {
+        let room_code = match maybe_code.filter(|c| c.len() == 8) {
+            Some(c) => c,
+            None => generate_unique_room_code(&state.pool)
+                .await
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        };
+        sqlx::query(
+            "UPDATE networks SET name = ?, cidr = ?, room_code = ?, room_mode = ?, room_pin_hash = ?, host_device_id = COALESCE(?, host_device_id), require_approval = ? WHERE id = ?",
+        )
+        .bind(req.name.trim())
+        .bind(&cidr)
+        .bind(&room_code)
+        .bind(room_mode)
+        .bind(&pin_hash)
+        .bind(&req.host_device_id)
+        .bind(require_approval)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+        return Ok(Json(json!({
+            "id": id,
+            "name": req.name.trim(),
+            "cidr": cidr,
+            "room_code": room_code,
+            "room_mode": room_mode,
+            "has_pin": pin_hash.is_some(),
+            "reused": true,
+        })));
+    }
+
     let room_code = generate_unique_room_code(&state.pool)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let id = uuid::Uuid::new_v4().to_string();
-    let cidr = req.cidr.unwrap_or_else(|| "10.144.0.0/24".to_string());
-    let require_approval = if req.require_approval.unwrap_or(false) { 1 } else { 0 };
     // 启动参数 --mode 决定新房间默认是否开启中转：public 默认关闭(0)，self_hosted 默认开启(1)
-    // 普通用户无法在 public 模式下自行开启中转，仅管理员可在「活跃房间监控」按房间单独放行
     let allow_relay = if state.forced_mode == ServerMode::SelfHosted { 1 } else { 0 };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "INSERT INTO networks (id, owner_id, name, cidr, room_code, room_pin_hash, host_device_id, require_approval, allow_relay, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO networks (id, owner_id, name, cidr, room_code, room_mode, room_pin_hash, host_device_id, require_approval, allow_relay, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&claims.sub)
     .bind(req.name.trim())
     .bind(&cidr)
     .bind(&room_code)
+    .bind(room_mode)
     .bind(&pin_hash)
     .bind(&req.host_device_id)
     .bind(require_approval)
@@ -707,7 +768,9 @@ async fn create_network(
         "name": req.name.trim(),
         "cidr": cidr,
         "room_code": room_code,
+        "room_mode": room_mode,
         "has_pin": pin_hash.is_some(),
+        "reused": false,
     })))
 }
 
@@ -757,22 +820,31 @@ async fn join_room_by_code(
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
     let code = req.room_code.trim();
-    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "房间号必须是 6 位纯数字"));
+    if code.len() != 8 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "房间号必须是 8 位纯数字"));
     }
     if !state.limiter.check(&format!("room_join:{}", claims.sub), 20, 300) {
         return Err(err_resp(StatusCode::TOO_MANY_REQUESTS, "尝试加入过于频繁，请稍后再试"));
     }
-    let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, owner_id, name, cidr, room_pin_hash FROM networks WHERE room_code = ? LIMIT 1",
+    let row: Option<(String, String, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, owner_id, name, cidr, room_mode, room_pin_hash, host_device_id FROM networks WHERE room_code = ? LIMIT 1",
     )
     .bind(code)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
-    let Some((net_id, owner_id, name, cidr, pin_hash)) = row else {
-        return Err(err_resp(StatusCode::NOT_FOUND, "未找到该 6 位房间号"));
+    let Some((net_id, owner_id, name, cidr, room_mode, pin_hash, host_device_id)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "未找到该 8 位房间号"));
     };
+
+    let host_online = if let Some(ref hdev) = host_device_id {
+        state.hub.is_online(hdev).await
+    } else {
+        !state.hub.peers_in_network(&net_id, "").await.is_empty()
+    };
+    if !host_online {
+        return Err(err_resp(StatusCode::CONFLICT, "房主当前不在线，无法加入房间"));
+    }
 
     if let Some(ref hash) = pin_hash {
         if !hash.is_empty() && owner_id != claims.sub && claims.user_role() != UserRole::Admin {
@@ -803,6 +875,7 @@ async fn join_room_by_code(
         "name": name,
         "cidr": cidr,
         "room_code": code,
+        "room_mode": room_mode,
         "is_owner": owner_id == claims.sub,
     })))
 }
@@ -1210,7 +1283,47 @@ async fn add_subnet_route(
     .execute(&state.pool)
     .await
     .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let routes: Vec<(String,)> = sqlx::query_as(
+        "SELECT cidr FROM subnet_routes WHERE device_id = ? AND enabled = 1 AND approved = 1",
+    )
+    .bind(&device_id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    state
+        .hub
+        .update_peer_routes(&device_id, routes.into_iter().map(|r| r.0).collect())
+        .await;
+
     Ok(Json(json!({ "id": id, "approved": approved != 0 })))
+}
+
+async fn clear_subnet_routes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT n.owner_id FROM devices d JOIN networks n ON n.id = d.network_id WHERE d.id = ?",
+    )
+    .bind(&device_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((owner_id,)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "设备不存在"));
+    };
+    if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "仅创建服务的房主或管理员可管理子网路由"));
+    }
+    let _ = sqlx::query("DELETE FROM subnet_routes WHERE device_id = ?")
+        .bind(&device_id)
+        .execute(&state.pool)
+        .await;
+    state.hub.update_peer_routes(&device_id, Vec::new()).await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn ws_signaling(

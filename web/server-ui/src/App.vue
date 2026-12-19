@@ -109,6 +109,19 @@ function formatBytes(bytes) {
   return `${v.toFixed(1)} ${units[i]}`
 }
 
+function natInfo(nat) {
+  const map = {
+    open: { label: '公网直连', grade: '完美', cls: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' },
+    full_cone: { label: '全锥形', grade: '优秀', cls: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' },
+    restricted_cone: { label: '受限锥形', grade: '良好', cls: 'bg-sky-50 text-sky-700 dark:bg-sky-950 dark:text-sky-300' },
+    port_restricted_cone: { label: '端口受限锥形', grade: '一般', cls: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' },
+    symmetric: { label: '对称型', grade: '较差', cls: 'bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300' },
+    blocked: { label: 'UDP 受阻', grade: '极差', cls: 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-300' },
+    unknown: { label: '未探测', grade: '未知', cls: 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400' },
+  }
+  return map[nat] || map.unknown
+}
+
 async function loadPublicInfo() {
   try {
     pubInfo.value = await api('/api/public/info')
@@ -635,8 +648,8 @@ onMounted(async () => {
             <h3 class="mb-3 text-sm font-semibold">在线节点 NAT 类型分布</h3>
             <div v-if="Object.keys(stats.nat_distribution || {}).length === 0" class="text-sm text-slate-400">暂无在线节点</div>
             <div v-else class="flex flex-wrap gap-3">
-              <div v-for="(cnt, k) in stats.nat_distribution" :key="k" class="rounded-xl bg-slate-100 px-3 py-2 text-xs font-medium dark:bg-slate-800">
-                {{ k }}: <span class="font-bold text-indigo-600">{{ cnt }}</span>
+              <div v-for="(cnt, k) in stats.nat_distribution" :key="k" class="rounded-xl px-3 py-2 text-xs font-medium" :class="natInfo(k).cls">
+                {{ natInfo(k).grade }} · {{ natInfo(k).label }}: <span class="font-bold">{{ cnt }}</span>
               </div>
             </div>
           </div>
@@ -649,14 +662,18 @@ onMounted(async () => {
           </div>
           <table class="w-full text-left text-sm">
             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">6 位房间号</th><th class="px-4 py-3">子网 CIDR</th><th class="px-4 py-3">密码</th><th class="px-4 py-3">打洞失败辅助中转</th><th class="px-4 py-3">操作</th></tr>
+              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">8 位房间号</th><th class="px-4 py-3">模式</th><th class="px-4 py-3">房主状态</th><th class="px-4 py-3">打洞失败辅助中转</th><th class="px-4 py-3">操作</th></tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
               <tr v-for="r in rooms" :key="r.id">
                 <td class="px-4 py-3 font-medium">{{ r.name }}</td>
                 <td class="px-4 py-3 font-mono font-bold text-indigo-600">{{ r.room_code || '-' }}</td>
-                <td class="px-4 py-3 font-mono text-xs">{{ r.cidr }}</td>
-                <td class="px-4 py-3 text-xs">{{ r.has_pin ? '已设密码' : '无密码' }}</td>
+                <td class="px-4 py-3 text-xs">{{ r.room_mode === 'subnet' ? '虚拟子网' : '端口映射' }}</td>
+                <td class="px-4 py-3 text-xs">
+                  <span class="rounded-full px-2 py-0.5 font-medium" :class="r.host_online ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950' : 'bg-slate-100 text-slate-500 dark:bg-slate-800'">
+                    {{ r.host_online ? '房主在线' : '房主离线' }}
+                  </span>
+                </td>
                 <td class="px-4 py-3">
                   <button
                     @click="toggleRoomRelay(r)"
@@ -691,7 +708,11 @@ onMounted(async () => {
                 </td>
                 <td class="px-4 py-3 text-xs text-slate-500">{{ d.os }}/{{ d.arch }}</td>
                 <td class="px-4 py-3 font-mono text-xs">{{ d.virtual_ip }}<span v-if="d.is_fixed_ip" class="ml-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:bg-indigo-950">固定</span></td>
-                <td class="px-4 py-3 text-xs">{{ d.last_nat_type }}</td>
+                <td class="px-4 py-3 text-xs">
+                  <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="natInfo(d.last_nat_type).cls">
+                    {{ natInfo(d.last_nat_type).grade }} · {{ natInfo(d.last_nat_type).label }}
+                  </span>
+                </td>
                 <td class="px-4 py-3">
                   <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="{
                     'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300': d.approval_status === 'approved',

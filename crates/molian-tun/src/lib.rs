@@ -1,15 +1,22 @@
 pub mod proxy;
 
+use std::net::Ipv4Addr;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::info;
+use tracing::{error, info};
 
 #[derive(Debug, Error)]
 pub enum TunError {
-    #[error("virtual NIC creation failed: {0}")]
+    #[error("创建虚拟网卡失败: {0}")]
     CreateFailed(String),
-    #[error("permission denied: administrator/root privileges required for TUN interface")]
+    #[error("权限不足：创建虚拟网卡需要管理员(Windows)/root(Linux)权限")]
     PermissionDenied,
+    #[error("Windows 缺少 Wintun 驱动文件：请将官方 wintun.dll 放到客户端同目录后重试 ({0})")]
+    MissingDriver(String),
+    #[error("虚拟 IP 或子网掩码无效: {0}")]
+    InvalidAddress(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,34 +39,66 @@ impl Default for TunConfig {
     }
 }
 
-/// 跨平台虚拟网卡抽象（Windows Wintun / Linux /dev/net/tun / macOS utun / Android VpnService fd）
+/// 跨平台真实虚拟网卡封装（基于 tun-rs：Linux /dev/net/tun、Windows Wintun、macOS utun）
 pub struct VirtualNic {
     pub config: TunConfig,
-    active: bool,
+    device: Option<tun_rs::SyncDevice>,
 }
 
 impl VirtualNic {
     pub fn open(config: TunConfig) -> Result<Self, TunError> {
-        info!(
-            "Opening virtual NIC '{}' ip={} mask={} mtu={} (platform={})",
-            config.name,
-            config.virtual_ip,
-            config.netmask,
-            config.mtu,
-            std::env::consts::OS
-        );
-        Ok(Self {
-            config,
-            active: true,
-        })
+        let ip = Ipv4Addr::from_str(config.virtual_ip.trim())
+            .map_err(|e| TunError::InvalidAddress(format!("ip={} ({})", config.virtual_ip, e)))?;
+        let mask = Ipv4Addr::from_str(config.netmask.trim())
+            .map_err(|e| TunError::InvalidAddress(format!("mask={} ({})", config.netmask, e)))?;
+
+        let builder = tun_rs::DeviceBuilder::new()
+            .name(&config.name)
+            .ipv4(ip, mask, None)
+            .mtu(config.mtu);
+
+        match builder.build_sync() {
+            Ok(dev) => {
+                info!(
+                    "已创建真实虚拟网卡 '{}' ip={} mask={} mtu={} (platform={})",
+                    config.name,
+                    config.virtual_ip,
+                    config.netmask,
+                    config.mtu,
+                    std::env::consts::OS
+                );
+                Ok(Self {
+                    config,
+                    device: Some(dev),
+                })
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let low = msg.to_ascii_lowercase();
+                error!("创建虚拟网卡 '{}' 失败: {}", config.name, msg);
+                if low.contains("wintun") || low.contains("module") || low.contains("dll") {
+                    Err(TunError::MissingDriver(msg))
+                } else if low.contains("permission")
+                    || low.contains("operation not permitted")
+                    || low.contains("access is denied")
+                    || low.contains("errno 1")
+                    || low.contains("errno 13")
+                {
+                    Err(TunError::PermissionDenied)
+                } else {
+                    Err(TunError::CreateFailed(msg))
+                }
+            }
+        }
     }
 
     pub fn is_active(&self) -> bool {
-        self.active
+        self.device.is_some()
     }
 
     pub fn close(&mut self) {
-        self.active = false;
-        info!("Closed virtual NIC '{}'", self.config.name);
+        if self.device.take().is_some() {
+            info!("已关闭虚拟网卡 '{}'", self.config.name);
+        }
     }
 }

@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use molian_proto::{ClientSignal, NatType, PeerEndpointInfo, ServerSignal};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, RwLock};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::auth::verify_jwt;
 use molian_proto::ServerMode;
@@ -126,6 +126,23 @@ impl SignalingHub {
             self.broadcast_network(&net_id, Some(device_id), &msg).await;
         }
     }
+
+    pub async fn update_peer_routes(&self, device_id: &str, routes: Vec<String>) {
+        let updated = {
+            let mut map = self.peers.write().await;
+            if let Some(peer) = map.get_mut(device_id) {
+                peer.info.subnet_routes = routes;
+                Some((peer.network_id.clone(), peer.info.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((net_id, info)) = updated {
+            let msg = serde_json::to_string(&ServerSignal::PeerUpdated { peer: info })
+                .unwrap_or_default();
+            self.broadcast_network(&net_id, Some(device_id), &msg).await;
+        }
+    }
 }
 
 pub async fn handle_signaling_socket(
@@ -149,6 +166,7 @@ pub async fn handle_signaling_socket(
     let mut authed_device_id: Option<String> = None;
     let mut authed_short_id: u64 = 0;
     let mut authed_network_id: Option<String> = None;
+    let mut close_reason = "client_closed";
 
     while let Some(Ok(frame)) = receiver.next().await {
         let Message::Text(text) = frame else {
@@ -182,6 +200,7 @@ pub async fn handle_signaling_socket(
                 let claims = match verify_jwt(&jwt_secret, &token) {
                     Ok(c) => c,
                     Err(_) => {
+                        close_reason = "unauthorized";
                         let _ = tx.send(
                             serde_json::to_string(&ServerSignal::Error {
                                 code: "unauthorized".to_string(),
@@ -423,8 +442,9 @@ pub async fn handle_signaling_socket(
 
     if let Some(dev_id) = authed_device_id {
         hub.unregister(&dev_id).await;
-        info!("signaling peer offline: {}", dev_id);
+        info!("signaling socket closed: device={} reason={}", dev_id, close_reason);
+    } else {
+        info!("signaling socket closed before auth: reason={}", close_reason);
     }
     writer_task.abort();
-    warn!("signaling socket closed");
 }

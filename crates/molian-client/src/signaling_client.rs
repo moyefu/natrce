@@ -187,10 +187,17 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 rx_kbps: 0.0,
                                 subnet_routes: p.subnet_routes,
                             }).collect();
+                            let has_remote_routes = guard.peers.iter().any(|p| !p.subnet_routes.is_empty());
                             let count = guard.peers.len();
                             guard.log(format!("信令握手成功 | 虚拟IP={} | 在线对端={} 台 | 中转={}", virtual_ip, count, if relay_enabled { "开启" } else { "禁用" }));
+                            let need_tun = guard.room_mode == "subnet" || has_remote_routes;
+                            drop(guard);
+                            if need_tun {
+                                crate::ensure_tun_open(&rt).await;
+                            }
                         }
                         ServerSignal::PeerUpdated { peer } => {
+                            let peer_has_routes = !peer.subnet_routes.is_empty();
                             let mut guard = rt.write().await;
                             let pv = PeerView {
                                 device_id: peer.device_id.clone(),
@@ -211,6 +218,11 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 *existing = pv;
                             } else {
                                 guard.peers.push(pv);
+                            }
+                            let need_tun = guard.room_mode == "subnet" || peer_has_routes;
+                            drop(guard);
+                            if need_tun {
+                                crate::ensure_tun_open(&rt).await;
                             }
                         }
                         ServerSignal::PeerOffline { device_id } => {
