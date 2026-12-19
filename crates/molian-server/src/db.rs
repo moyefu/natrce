@@ -88,6 +88,9 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             owner_id TEXT NOT NULL,
             name TEXT NOT NULL,
             cidr TEXT NOT NULL DEFAULT '10.144.0.0/24',
+            room_code TEXT UNIQUE,
+            room_pin_hash TEXT,
+            host_device_id TEXT,
             require_approval INTEGER NOT NULL DEFAULT 1,
             allow_relay INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
@@ -166,7 +169,52 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     for sql in stmts {
         sqlx::query(sql).execute(pool).await?;
     }
+
+    // 兼容已有 SQLite 数据库：安全补充房间号/密码/房主设备列
+    let alter_stmts = [
+        "ALTER TABLE networks ADD COLUMN room_code TEXT",
+        "ALTER TABLE networks ADD COLUMN room_pin_hash TEXT",
+        "ALTER TABLE networks ADD COLUMN host_device_id TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_networks_room_code ON networks(room_code) WHERE room_code IS NOT NULL",
+    ];
+    for sql in alter_stmts {
+        let _ = sqlx::query(sql).execute(pool).await;
+    }
+
+    // 为历史上还没有 room_code 的网络补齐 6 位纯数字房间号
+    let missing: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM networks WHERE room_code IS NULL OR room_code = ''")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    for (net_id,) in missing {
+        if let Ok(code) = generate_unique_room_code(pool).await {
+            let _ = sqlx::query("UPDATE networks SET room_code = ? WHERE id = ?")
+                .bind(code)
+                .bind(net_id)
+                .execute(pool)
+                .await;
+        }
+    }
     Ok(())
+}
+
+/// 生成全局唯一的固定 6 位纯数字房间号 (100000..=999999)
+pub async fn generate_unique_room_code(pool: &SqlitePool) -> Result<String> {
+    use rand::Rng;
+    for _ in 0..50 {
+        let num: u32 = rand::thread_rng().gen_range(100_000..=999_999);
+        let code = num.to_string();
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM networks WHERE room_code = ? LIMIT 1")
+                .bind(&code)
+                .fetch_optional(pool)
+                .await?;
+        if exists.is_none() {
+            return Ok(code);
+        }
+    }
+    anyhow::bail!("failed to generate unique 6-digit room code")
 }
 
 pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>> {

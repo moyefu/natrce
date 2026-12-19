@@ -29,3 +29,4 @@ chrono.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+rand.workspace = true

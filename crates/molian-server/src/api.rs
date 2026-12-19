@@ -17,7 +17,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::{
     auth::{hash_code, hash_password, sign_jwt, verify_jwt, verify_password, Claims, RateLimiter},
-    db::{allocate_virtual_ip, load_settings, set_setting, write_audit, SystemSettings},
+    db::{allocate_virtual_ip, generate_unique_room_code, load_settings, set_setting, write_audit, SystemSettings},
     email::send_verification_email,
     signaling::{handle_signaling_socket, SignalingHub},
     ui::static_handler,
@@ -81,8 +81,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/audit-logs", get(list_audit_logs))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/networks/{id}", patch(update_network))
+        .route("/api/networks/{id}/room", patch(update_room_pin))
         .route("/api/networks/{id}/invites", post(create_invite))
         .route("/api/invites/accept", post(accept_invite))
+        .route("/api/rooms/join", post(join_room_by_code))
         .route("/api/devices", get(list_devices).post(register_device))
         .route("/api/devices/{id}/approve", post(approve_device))
         .route("/api/devices/{id}/ip", patch(update_device_ip))
@@ -536,6 +538,10 @@ struct NetworkDto {
     owner_id: String,
     name: String,
     cidr: String,
+    room_code: String,
+    has_pin: bool,
+    host_device_id: Option<String>,
+    is_owner: bool,
     require_approval: bool,
     allow_relay: bool,
     created_at: String,
@@ -546,17 +552,17 @@ async fn list_networks(
     headers: HeaderMap,
 ) -> ApiResult<Vec<NetworkDto>> {
     let claims = extract_claims(&state, &headers)?;
-    let rows: Vec<(String, String, String, String, i64, i64, String)> =
+    let rows: Vec<(String, String, String, String, Option<String>, Option<String>, Option<String>, i64, i64, String)> =
         if claims.user_role() == UserRole::Admin {
             sqlx::query_as(
-                "SELECT id, owner_id, name, cidr, require_approval, allow_relay, created_at FROM networks ORDER BY created_at DESC",
+                "SELECT id, owner_id, name, cidr, room_code, room_pin_hash, host_device_id, require_approval, allow_relay, created_at FROM networks ORDER BY created_at DESC",
             )
             .fetch_all(&state.pool)
             .await
             .unwrap_or_default()
         } else {
             sqlx::query_as(
-                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.require_approval, n.allow_relay, n.created_at
+                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.room_code, n.room_pin_hash, n.host_device_id, n.require_approval, n.allow_relay, n.created_at
                  FROM networks n LEFT JOIN network_members m ON m.network_id = n.id
                  WHERE n.owner_id = ? OR m.user_id = ? ORDER BY n.created_at DESC",
             )
@@ -569,11 +575,15 @@ async fn list_networks(
 
     Ok(Json(
         rows.into_iter()
-            .map(|(id, owner_id, name, cidr, req_app, relay, created_at)| NetworkDto {
+            .map(|(id, owner_id, name, cidr, room_code, pin_hash, host_device_id, req_app, relay, created_at)| NetworkDto {
+                is_owner: owner_id == claims.sub,
                 id,
                 owner_id,
                 name,
                 cidr,
+                room_code: room_code.unwrap_or_default(),
+                has_pin: pin_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                host_device_id,
                 require_approval: req_app != 0,
                 allow_relay: relay != 0,
                 created_at,
@@ -586,8 +596,22 @@ async fn list_networks(
 struct CreateNetworkReq {
     name: String,
     cidr: Option<String>,
+    room_pin: Option<String>,
+    host_device_id: Option<String>,
     require_approval: Option<bool>,
     allow_relay: Option<bool>,
+}
+
+fn validate_pin(pin: &Option<String>) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(raw) = pin.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() != 4 || !raw.chars().all(|c| c.is_ascii_digit()) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "房间密码必须是 4 位纯数字（或留空不设密码）"));
+    }
+    let hashed = hash_password(raw)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Some(hashed))
 }
 
 async fn create_network(
@@ -596,19 +620,26 @@ async fn create_network(
     Json(req): Json<CreateNetworkReq>,
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
+    let pin_hash = validate_pin(&req.room_pin)?;
+    let room_code = generate_unique_room_code(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let id = uuid::Uuid::new_v4().to_string();
     let cidr = req.cidr.unwrap_or_else(|| "10.144.0.0/24".to_string());
-    let require_approval = if req.require_approval.unwrap_or(true) { 1 } else { 0 };
+    let require_approval = if req.require_approval.unwrap_or(false) { 1 } else { 0 };
     let allow_relay = if req.allow_relay.unwrap_or(true) { 1 } else { 0 };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "INSERT INTO networks (id, owner_id, name, cidr, require_approval, allow_relay, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO networks (id, owner_id, name, cidr, room_code, room_pin_hash, host_device_id, require_approval, allow_relay, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&claims.sub)
     .bind(req.name.trim())
     .bind(&cidr)
+    .bind(&room_code)
+    .bind(&pin_hash)
+    .bind(&req.host_device_id)
     .bind(require_approval)
     .bind(allow_relay)
     .bind(&now)
@@ -616,7 +647,109 @@ async fn create_network(
     .await
     .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    Ok(Json(json!({ "id": id, "cidr": cidr })))
+    Ok(Json(json!({
+        "id": id,
+        "name": req.name.trim(),
+        "cidr": cidr,
+        "room_code": room_code,
+        "has_pin": pin_hash.is_some(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct UpdateRoomPinReq {
+    room_pin: Option<String>,
+}
+
+async fn update_room_pin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateRoomPinReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let row: Option<(String,)> = sqlx::query_as("SELECT owner_id FROM networks WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+    let Some((owner_id,)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "房间不存在"));
+    };
+    if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "仅房主或管理员可修改房间密码"));
+    }
+    let pin_hash = validate_pin(&req.room_pin)?;
+    sqlx::query("UPDATE networks SET room_pin_hash = ? WHERE id = ?")
+        .bind(&pin_hash)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "has_pin": pin_hash.is_some() })))
+}
+
+#[derive(Deserialize)]
+struct JoinRoomReq {
+    room_code: String,
+    room_pin: Option<String>,
+}
+
+async fn join_room_by_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<JoinRoomReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let code = req.room_code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "房间号必须是 6 位纯数字"));
+    }
+    if !state.limiter.check(&format!("room_join:{}", claims.sub), 20, 300) {
+        return Err(err_resp(StatusCode::TOO_MANY_REQUESTS, "尝试加入过于频繁，请稍后再试"));
+    }
+    let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, owner_id, name, cidr, room_pin_hash FROM networks WHERE room_code = ? LIMIT 1",
+    )
+    .bind(code)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((net_id, owner_id, name, cidr, pin_hash)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "未找到该 6 位房间号"));
+    };
+
+    if let Some(ref hash) = pin_hash {
+        if !hash.is_empty() && owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+            let supplied = req.room_pin.as_deref().unwrap_or("").trim();
+            if supplied.is_empty() || !verify_password(supplied, hash) {
+                return Err(err_resp(StatusCode::FORBIDDEN, "房间密码错误"));
+            }
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    if owner_id != claims.sub {
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO network_members (network_id, user_id, role, invited_by, joined_at)
+             VALUES (?, ?, 'member', ?, ?)",
+        )
+        .bind(&net_id)
+        .bind(&claims.sub)
+        .bind(&owner_id)
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "network_id": net_id,
+        "name": name,
+        "cidr": cidr,
+        "room_code": code,
+        "is_owner": owner_id == claims.sub,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -989,19 +1122,20 @@ async fn add_subnet_route(
     Json(req): Json<AddRouteReq>,
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT network_id, user_id FROM devices WHERE id = ?")
-            .bind(&device_id)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
-    let Some((network_id, user_id)) = row else {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT d.network_id, n.owner_id FROM devices d JOIN networks n ON n.id = d.network_id WHERE d.id = ?",
+    )
+    .bind(&device_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((network_id, owner_id)) = row else {
         return Err(err_resp(StatusCode::NOT_FOUND, "设备不存在"));
     };
-    if user_id != claims.sub && claims.user_role() != UserRole::Admin {
-        return Err(err_resp(StatusCode::FORBIDDEN, "无权为该设备申报路由"));
+    if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "仅创建服务的房主或管理员可申报子网路由"));
     }
-    let approved = if claims.user_role() == UserRole::Admin { 1 } else { 0 };
+    let approved = 1;
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO subnet_routes (id, device_id, network_id, cidr, enabled, approved, created_at)

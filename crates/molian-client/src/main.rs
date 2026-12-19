@@ -3,6 +3,7 @@ mod service;
 mod signaling_client;
 mod ui;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,9 +11,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    routing::{get, post, put},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use chrono::Utc;
@@ -34,17 +35,19 @@ use crate::service::handle_service_command;
 use crate::signaling_client::run_signaling_loop;
 use crate::ui::static_handler;
 
+const UI_COOKIE_NAME: &str = "molian_ui_sid";
+
 #[derive(Debug, Clone, Parser)]
 #[command(name = "molian-client", about = "墨连 (MoLian) P2P 虚拟组网客户端")]
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<ClientCommand>,
 
-    /// 本地 Web 管理面板监听地址（默认仅本机；若开放给局域网访问请配合 --ui-password）
+    /// 本地 Web 管理面板监听地址（默认仅本机；开放非 127.0.0.1 监听时也受账号密码 Cookie 保护）
     #[arg(long, env = "MOLIAN_UI_LISTEN", default_value = "127.0.0.1:28680", global = true)]
     pub ui_listen: String,
 
-    /// 墨连信令服务端地址（若指定则覆盖本地配置文件中的地址）
+    /// 墨连信令服务端地址
     #[arg(long, env = "MOLIAN_SERVER", default_value = "https://natrce.moyefu.cn", global = true)]
     pub server: String,
 
@@ -56,26 +59,19 @@ pub struct Args {
     #[arg(long, env = "MOLIAN_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
-    /// 局域网访问面板密码（开放非 127.0.0.1 监听时强烈建议设置）
+    /// 兼容旧参数
     #[arg(long, env = "MOLIAN_UI_PASSWORD", global = true)]
     pub ui_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ClientCommand {
-    /// 安装为系统服务并启动
     Install,
-    /// 卸载系统服务
     Uninstall,
-    /// 启动系统服务
     Start,
-    /// 停止系统服务
     Stop,
-    /// 重启系统服务
     Restart,
-    /// 查看系统服务运行状态
     Status,
-    /// 前台运行客户端（默认行为）
     Run,
 }
 
@@ -93,7 +89,7 @@ pub struct ClientConfigState {
     pub port_forwards: Vec<PortForwardRule>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PortForwardRule {
     pub name: String,
     pub protocol: String,
@@ -108,6 +104,12 @@ pub struct NetworkItem {
     pub id: String,
     pub name: String,
     pub cidr: String,
+    #[serde(default)]
+    pub room_code: String,
+    #[serde(default)]
+    pub has_pin: bool,
+    #[serde(default)]
+    pub is_owner: bool,
     pub allow_relay: bool,
 }
 
@@ -129,6 +131,10 @@ pub struct RuntimeState {
     pub persisted: PersistedClientConfig,
     pub config: ClientConfigState,
     pub public_key: String,
+    /// 当前客户端角色: "none" (大厅) | "host" (创建服务的房主) | "member" (加入方)
+    pub role: String,
+    pub room_code: String,
+    pub room_has_pin: bool,
     pub connected: bool,
     pub status_text: String,
     pub server_mode: String,
@@ -140,6 +146,8 @@ pub struct RuntimeState {
     pub logs: Vec<String>,
     pub nic: Option<VirtualNic>,
     pub sig_task: Option<JoinHandle<()>>,
+    /// 已通过密码解锁控制台的本地会话 ID 集合
+    pub ui_sessions: HashSet<String>,
 }
 
 impl RuntimeState {
@@ -161,6 +169,8 @@ impl RuntimeState {
         self.persisted.device_id = self.config.device_id.clone();
         self.persisted.token = self.config.token.clone();
         self.persisted.virtual_ip = self.virtual_ip.clone();
+        self.persisted.role = self.role.clone();
+        self.persisted.room_code = self.room_code.clone();
         self.persisted.subnet_routes = self.config.subnet_routes.clone();
         self.persisted.port_forwards = self.config.port_forwards.clone();
         let _ = save_config(&self.config_path, &self.persisted);
@@ -179,10 +189,42 @@ fn api_err(status: StatusCode, msg: impl Into<String>) -> ApiErr {
     (status, Json(json!({ "error": msg.into() })))
 }
 
+fn extract_ui_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let mut kv = part.trim().splitn(2, '=');
+        if kv.next()? == UI_COOKIE_NAME {
+            let v = kv.next()?.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn require_ui_auth(state: &AppState, headers: &HeaderMap) -> Result<String, ApiErr> {
+    let sid = extract_ui_cookie(headers)
+        .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "请先登录解锁客户端控制台"))?;
+    let ok = state.rt.read().await.ui_sessions.contains(&sid);
+    if !ok {
+        return Err(api_err(StatusCode::UNAUTHORIZED, "会话已失效，请重新登录"));
+    }
+    Ok(sid)
+}
+
+fn make_cookie_header(sid: &str, max_age_secs: i64) -> HeaderValue {
+    let val = format!(
+        "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+        UI_COOKIE_NAME, sid, max_age_secs
+    );
+    HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
 async fn start_connection_inner(rt_arc: &Arc<RwLock<RuntimeState>>) -> Result<(), String> {
     let mut rt = rt_arc.write().await;
     if rt.config.token.trim().is_empty() || rt.config.device_id.trim().is_empty() {
-        return Err("请先登录账号并绑定本机设备".to_string());
+        return Err("请先创建服务或通过房间号加入组网".to_string());
     }
     if let Some(prev) = rt.sig_task.take() {
         prev.abort();
@@ -202,7 +244,8 @@ async fn start_connection_inner(rt_arc: &Arc<RwLock<RuntimeState>>) -> Result<()
     rt.connected = true;
     rt.status_text = "正在连接信令并执行 NAT 探测...".to_string();
     let url = rt.config.server_url.clone();
-    rt.log(format!("启动连接 -> {}", url));
+    let code = rt.room_code.clone();
+    rt.log(format!("启动连接 -> {} (房间号 {})", url, code));
     let rt_clone = Arc::clone(rt_arc);
     rt.sig_task = Some(tokio::spawn(run_signaling_loop(rt_clone)));
     Ok(())
@@ -224,15 +267,12 @@ async fn main() -> Result<()> {
     let config_path = args.config.clone().unwrap_or_else(default_config_path);
     let mut persisted = load_config(&config_path);
 
-    // 若用户显式传了 --stun 则覆盖
     if !args.stun.trim().is_empty() {
         persisted.stun_addr = args.stun.trim().to_string();
     }
-    // 若配置文件里的 server_url 为空则使用 CLI 默认值
     if persisted.server_url.trim().is_empty() {
         persisted.server_url = args.server.clone();
     }
-    // 如果命令行显式指定了非默认 server，则同步更新
     if args.server != "https://natrce.moyefu.cn" {
         persisted.server_url = args.server.clone();
     }
@@ -252,9 +292,6 @@ async fn main() -> Result<()> {
         subnet_routes: persisted.subnet_routes.clone(),
         port_forwards: persisted.port_forwards.clone(),
     };
-    let should_auto_connect = !config.token.is_empty()
-        && !config.network_id.is_empty()
-        && !config.device_id.is_empty();
 
     let mut rt = RuntimeState {
         config_path,
@@ -262,8 +299,12 @@ async fn main() -> Result<()> {
         persisted,
         config,
         public_key,
+        // 启动时不自动连接，停留在「创建 / 加入大厅」并要求登录/解锁控制台
+        role: "none".to_string(),
+        room_code: String::new(),
+        room_has_pin: false,
         connected: false,
-        status_text: "未连接".to_string(),
+        status_text: "未接入房间".to_string(),
         server_mode: String::new(),
         nat_type: NatType::Unknown,
         relay_available: false,
@@ -272,6 +313,7 @@ async fn main() -> Result<()> {
         logs: Vec::new(),
         nic: None,
         sig_task: None,
+        ui_sessions: HashSet::new(),
     };
     rt.log(format!(
         "墨连客户端启动 | os={} arch={} | 信令={} | STUN={}",
@@ -281,33 +323,24 @@ async fn main() -> Result<()> {
         if rt.config.stun_addr.is_empty() { "自动发现" } else { &rt.config.stun_addr }
     ));
 
-    if !args.ui_listen.starts_with("127.0.0.1") && args.ui_password.is_none() {
-        rt.log("警告：Web 面板正在监听非本机地址但未设置 --ui-password，建议尽快配置访问密码");
-    }
-
     let rt_arc = Arc::new(RwLock::new(rt));
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .build()?;
 
-    // 若本地已记住登录，启动即自动恢复连接
-    if should_auto_connect {
-        let rt_boot = Arc::clone(&rt_arc);
-        tokio::spawn(async move {
-            rt_boot.write().await.log("检测到已保存的登录凭证，正在自动恢复连接...");
-            let _ = start_connection_inner(&rt_boot).await;
-        });
-    }
-
     let state = AppState { rt: rt_arc, http };
 
     let app = Router::new()
         .route("/api/health", get(health))
-        .route("/api/status", get(get_status))
+        .route("/api/ui/state", get(public_ui_state))
         .route("/api/auth/login", post(proxy_login))
         .route("/api/auth/logout", post(logout))
+        .route("/api/status", get(get_status))
         .route("/api/networks", get(fetch_networks))
-        .route("/api/networks/select", post(select_network))
+        .route("/api/rooms/create", post(create_room))
+        .route("/api/rooms/join", post(join_room))
+        .route("/api/rooms/leave", post(leave_room))
+        .route("/api/rooms/pin", patch(update_room_pin))
         .route("/api/config", put(update_config))
         .route("/api/connect", post(connect))
         .route("/api/disconnect", post(disconnect))
@@ -327,14 +360,32 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok", "service": "molian-client" }))
 }
 
-async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
+/// 仅返回脱敏状态，用于未解锁浏览器判断是「首次登录」还是「已绑定需解锁」
+async fn public_ui_state(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let rt = state.rt.read().await;
-    let logged_in = !rt.config.token.is_empty() && rt.persisted.user.is_some();
+    let authed = extract_ui_cookie(&headers)
+        .map(|sid| rt.ui_sessions.contains(&sid))
+        .unwrap_or(false);
     Json(json!({
+        "authenticated": authed,
+        "has_saved_account": rt.persisted.user.is_some() && !rt.config.token.is_empty(),
+        "server_url": rt.config.server_url,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "logged_in": logged_in,
+    }))
+}
+
+async fn get_status(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
+    let rt = state.rt.read().await;
+    Ok(Json(json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "logged_in": true,
         "user": rt.persisted.user,
+        "role": rt.role,
+        "room_code": rt.room_code,
+        "room_has_pin": rt.room_has_pin,
         "connected": rt.connected,
         "status_text": rt.status_text,
         "server_mode": rt.server_mode,
@@ -345,7 +396,7 @@ async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         "config": rt.config,
         "networks": rt.networks,
         "peers": rt.peers,
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -367,13 +418,13 @@ async fn fetch_server_networks(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| format!("无法连接服务端获取网络列表: {}", e))?;
+        .map_err(|e| format!("无法连接服务端获取房间列表: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("获取网络列表失败 ({})", resp.status()));
+        return Err(format!("获取房间列表失败 ({})", resp.status()));
     }
     resp.json::<Vec<NetworkItem>>()
         .await
-        .map_err(|e| format!("解析网络列表失败: {}", e))
+        .map_err(|e| format!("解析房间列表失败: {}", e))
 }
 
 async fn register_self_device(
@@ -398,7 +449,7 @@ async fn register_self_device(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("注册本机设备失败: {}", e))?;
+        .map_err(|e| format!("绑定本机设备失败: {}", e))?;
     let val: serde_json::Value = resp
         .json()
         .await
@@ -424,11 +475,12 @@ async fn register_self_device(
     Ok((id, vip, status))
 }
 
+/// 登录 / 解锁控制台：校验通过后下发 HttpOnly 会话 Cookie，停留在「创建/加入大厅」（不自动连接）
 async fn proxy_login(
     State(state): State<AppState>,
     Json(req): Json<LoginPayload>,
-) -> Result<impl IntoResponse, ApiErr> {
-    let (server_url, mut stun_addr, device_name, public_key) = {
+) -> Result<Response, ApiErr> {
+    let (server_url, mut stun_addr) = {
         let rt = state.rt.read().await;
         let s_url = req
             .server_url
@@ -441,10 +493,9 @@ async fn proxy_login(
             .stun_addr
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| rt.config.stun_addr.clone());
-        (s_url, st, rt.config.device_name.clone(), rt.public_key.clone())
+        (s_url, st)
     };
 
-    // 1. 拉取服务端公共信息（自动同步双域名 STUN 地址）
     let info_url = format!("{}/api/public/info", server_url);
     let mut server_mode = String::new();
     if let Ok(resp) = state.http.get(&info_url).send().await {
@@ -465,7 +516,6 @@ async fn proxy_login(
         }
     }
 
-    // 2. 代理登录服务端
     let login_url = format!("{}/api/auth/login", server_url);
     let resp = state
         .http
@@ -496,87 +546,66 @@ async fn proxy_login(
         .and_then(|v| v.as_str())
         .ok_or_else(|| api_err(StatusCode::BAD_GATEWAY, "服务端未返回 token"))?
         .to_string();
-    let user_val = val
+    let user: SavedUser = val
         .get("user")
-        .ok_or_else(|| api_err(StatusCode::BAD_GATEWAY, "服务端未返回用户信息"))?;
-    let user: SavedUser = serde_json::from_value(user_val.clone())
-        .map_err(|_| api_err(StatusCode::BAD_GATEWAY, "用户信息格式异常"))?;
+        .ok_or_else(|| api_err(StatusCode::BAD_GATEWAY, "服务端未返回用户信息"))
+        .and_then(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|_| api_err(StatusCode::BAD_GATEWAY, "用户信息格式异常"))
+        })?;
 
-    // 3. 获取网络列表（若为空则自动创建默认网络）
-    let mut networks = fetch_server_networks(&state.http, &server_url, &token)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
-
-    if networks.is_empty() {
-        let create_url = format!("{}/api/networks", server_url);
-        let c_resp = state
-            .http
-            .post(&create_url)
-            .bearer_auth(&token)
-            .json(&json!({ "name": "我的默认网络" }))
-            .send()
-            .await
-            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("创建默认网络失败: {}", e)))?;
-        if c_resp.status().is_success() {
-            networks = fetch_server_networks(&state.http, &server_url, &token)
-                .await
-                .unwrap_or_default();
+    // 如果当前客户端已被其他账号绑定且正在运行，拒绝跨账号抢占解锁
+    {
+        let rt = state.rt.read().await;
+        if rt.connected {
+            if let Some(ref bound) = rt.persisted.user {
+                if bound.id != user.id {
+                    return Err(api_err(
+                        StatusCode::FORBIDDEN,
+                        "当前客户端正在运行其他账号的组网，请先用原账号登录解锁",
+                    ));
+                }
+            }
         }
     }
 
-    let target_net = networks
-        .first()
-        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "当前账号下没有可用虚拟网络"))?
-        .clone();
+    let networks = fetch_server_networks(&state.http, &server_url, &token)
+        .await
+        .unwrap_or_default();
 
-    // 4. 幂等注册/绑定本机设备
-    let (device_id, virtual_ip, approval_status) = register_self_device(
-        &state.http,
-        &server_url,
-        &token,
-        &target_net.id,
-        &device_name,
-        &public_key,
-    )
-    .await
-    .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
-
-    // 5. 持久化状态
+    let sid = uuid_like_token();
     {
         let mut rt = state.rt.write().await;
         rt.config.server_url = server_url;
         rt.config.stun_addr = stun_addr;
         rt.config.token = token;
-        rt.config.network_id = target_net.id.clone();
-        rt.config.device_id = device_id.clone();
         rt.persisted.user = Some(user.clone());
         rt.server_mode = server_mode;
-        rt.virtual_ip = virtual_ip.clone();
+        let net_count = networks.len();
         rt.networks = networks;
-        rt.log(format!(
-            "登录成功 ({}) | 自动绑定网络「{}」| 虚拟IP={} ({})",
-            user.username, target_net.name, virtual_ip, approval_status
-        ));
+        rt.ui_sessions.insert(sid.clone());
+        rt.log(format!("账号 {} 已登录控制台（发现 {} 个同账号房间）", user.username, net_count));
         rt.sync_and_save();
     }
 
-    // 6. 若已获批，自动发起连接
-    if approval_status == "approved" {
-        let _ = start_connection_inner(&state.rt).await;
-    }
-
-    Ok(Json(json!({
-        "ok": true,
-        "user": user,
-        "network_id": target_net.id,
-        "device_id": device_id,
-        "virtual_ip": virtual_ip,
-        "approval_status": approval_status,
-    })))
+    let mut resp = Json(json!({ "ok": true, "user": user })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, make_cookie_header(&sid, 86400 * 7));
+    Ok(resp)
 }
 
-async fn logout(State(state): State<AppState>) -> impl IntoResponse {
+fn uuid_like_token() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let mut rt = state.rt.write().await;
+    if let Some(sid) = extract_ui_cookie(&headers) {
+        rt.ui_sessions.remove(&sid);
+    }
     rt.connected = false;
     if let Some(task) = rt.sig_task.take() {
         task.abort();
@@ -584,6 +613,9 @@ async fn logout(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(mut nic) = rt.nic.take() {
         nic.close();
     }
+    rt.role = "none".to_string();
+    rt.room_code.clear();
+    rt.room_has_pin = false;
     rt.config.token.clear();
     rt.config.network_id.clear();
     rt.config.device_id.clear();
@@ -591,20 +623,22 @@ async fn logout(State(state): State<AppState>) -> impl IntoResponse {
     rt.virtual_ip.clear();
     rt.networks.clear();
     rt.peers.clear();
-    rt.status_text = "未连接".to_string();
-    rt.log("已退出登录并清除本地凭证");
+    rt.status_text = "未接入房间".to_string();
+    rt.log("已退出登录并清除本地会话");
     rt.sync_and_save();
-    Json(json!({ "ok": true }))
+
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, make_cookie_header("", 0));
+    resp
 }
 
-async fn fetch_networks(State(state): State<AppState>) -> Result<impl IntoResponse, ApiErr> {
+async fn fetch_networks(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
     let (server_url, token) = {
         let rt = state.rt.read().await;
         (rt.config.server_url.clone(), rt.config.token.clone())
     };
-    if token.is_empty() {
-        return Err(api_err(StatusCode::UNAUTHORIZED, "尚未登录"));
-    }
     let nets = fetch_server_networks(&state.http, &server_url, &token)
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
@@ -613,14 +647,19 @@ async fn fetch_networks(State(state): State<AppState>) -> Result<impl IntoRespon
 }
 
 #[derive(Deserialize)]
-struct SelectNetworkReq {
-    network_id: String,
+struct CreateRoomReq {
+    name: String,
+    cidr: Option<String>,
+    room_pin: Option<String>,
 }
 
-async fn select_network(
+/// 成为房主（Host）：创建服务、生成 6 位纯数字房间号（+可选 4 位密码）、绑定本机并启动连接
+async fn create_room(
     State(state): State<AppState>,
-    Json(req): Json<SelectNetworkReq>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRoomReq>,
 ) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
     let (server_url, token, device_name, public_key) = {
         let rt = state.rt.read().await;
         (
@@ -630,28 +669,68 @@ async fn select_network(
             rt.public_key.clone(),
         )
     };
-    if token.is_empty() {
-        return Err(api_err(StatusCode::UNAUTHORIZED, "尚未登录"));
+    if req.name.trim().is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "请填写房间/服务名称"));
     }
+
+    let url = format!("{}/api/networks", server_url);
+    let resp = state
+        .http
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": req.name.trim(),
+            "cidr": req.cidr.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "10.144.0.0/24".to_string()),
+            "room_pin": req.room_pin,
+            "require_approval": false,
+        }))
+        .send()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("创建房间失败: {}", e)))?;
+
+    let st = resp.status();
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if !st.is_success() {
+        let msg = val.get("error").and_then(|v| v.as_str()).unwrap_or("创建房间失败");
+        return Err(api_err(StatusCode::BAD_REQUEST, msg));
+    }
+
+    let net_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let room_code = val.get("room_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let has_pin = val.get("has_pin").and_then(|v| v.as_bool()).unwrap_or(false);
+
     let (device_id, virtual_ip, approval_status) = register_self_device(
         &state.http,
         &server_url,
         &token,
-        req.network_id.trim(),
+        &net_id,
         &device_name,
         &public_key,
     )
     .await
     .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
 
+    let nets = fetch_server_networks(&state.http, &server_url, &token)
+        .await
+        .unwrap_or_default();
+
     {
         let mut rt = state.rt.write().await;
-        rt.config.network_id = req.network_id.trim().to_string();
+        rt.role = "host".to_string();
+        rt.room_code = room_code.clone();
+        rt.room_has_pin = has_pin;
+        rt.config.network_id = net_id.clone();
         rt.config.device_id = device_id.clone();
         rt.virtual_ip = virtual_ip.clone();
+        rt.networks = nets;
         rt.log(format!(
-            "已切换网络 -> {} | 虚拟IP={} ({})",
-            req.network_id, virtual_ip, approval_status
+            "已创建服务（房主模式）| 房间号={} | 虚拟IP={} | 密码={}",
+            room_code,
+            virtual_ip,
+            if has_pin { "已设置" } else { "无" }
         ));
         rt.sync_and_save();
     }
@@ -662,33 +741,223 @@ async fn select_network(
 
     Ok(Json(json!({
         "ok": true,
-        "device_id": device_id,
+        "role": "host",
+        "network_id": net_id,
+        "room_code": room_code,
+        "has_pin": has_pin,
+        "virtual_ip": virtual_ip,
+    })))
+}
+
+#[derive(Deserialize)]
+struct JoinRoomReq {
+    room_code: Option<String>,
+    room_pin: Option<String>,
+    network_id: Option<String>,
+}
+
+/// 加入房间：可通过 6 位数字房间号(+可选4位密码)，或从同账号自动发现列表直接传 network_id 接入
+async fn join_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<JoinRoomReq>,
+) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
+    let (server_url, token, device_name, public_key) = {
+        let rt = state.rt.read().await;
+        (
+            rt.config.server_url.clone(),
+            rt.config.token.clone(),
+            rt.config.device_name.clone(),
+            rt.public_key.clone(),
+        )
+    };
+
+    let (net_id, room_code, is_owner, has_pin) = if let Some(ref code) = req.room_code.as_ref().filter(|s| !s.trim().is_empty()) {
+        let url = format!("{}/api/rooms/join", server_url);
+        let resp = state
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "room_code": code.trim(),
+                "room_pin": req.room_pin,
+            }))
+            .send()
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("加入房间失败: {}", e)))?;
+        let st = resp.status();
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        if !st.is_success() {
+            let msg = val.get("error").and_then(|v| v.as_str()).unwrap_or("加入房间失败");
+            return Err(api_err(StatusCode::FORBIDDEN, msg));
+        }
+        (
+            val.get("network_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            val.get("room_code").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            val.get("is_owner").and_then(|v| v.as_bool()).unwrap_or(false),
+            req.room_pin.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+        )
+    } else if let Some(ref nid) = req.network_id.as_ref().filter(|s| !s.trim().is_empty()) {
+        let nets = fetch_server_networks(&state.http, &server_url, &token)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+        let found = nets
+            .iter()
+            .find(|n| n.id == nid.trim())
+            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "未找到该同账号房间"))?;
+        (found.id.clone(), found.room_code.clone(), found.is_owner, found.has_pin)
+    } else {
+        return Err(api_err(StatusCode::BAD_REQUEST, "请输入 6 位数字房间号或选择同账号房间"));
+    };
+
+    let (device_id, virtual_ip, approval_status) = register_self_device(
+        &state.http,
+        &server_url,
+        &token,
+        &net_id,
+        &device_name,
+        &public_key,
+    )
+    .await
+    .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+
+    // 同账号直接接入时默认按 member（加入方极简只读视图），只有主动「创建服务」的客户端才是 host
+    let assigned_role = "member".to_string();
+    let _ = is_owner;
+
+    {
+        let mut rt = state.rt.write().await;
+        rt.role = assigned_role.clone();
+        rt.room_code = room_code.clone();
+        rt.room_has_pin = has_pin;
+        rt.config.network_id = net_id.clone();
+        rt.config.device_id = device_id.clone();
+        rt.virtual_ip = virtual_ip.clone();
+        rt.log(format!(
+            "已加入房间 {}（加入方只读模式）| 虚拟IP={} ({})",
+            room_code, virtual_ip, approval_status
+        ));
+        rt.sync_and_save();
+    }
+
+    if approval_status == "approved" {
+        let _ = start_connection_inner(&state.rt).await;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "role": assigned_role,
+        "network_id": net_id,
+        "room_code": room_code,
         "virtual_ip": virtual_ip,
         "approval_status": approval_status,
     })))
 }
 
+async fn leave_room(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
+    let mut rt = state.rt.write().await;
+    rt.connected = false;
+    if let Some(task) = rt.sig_task.take() {
+        task.abort();
+    }
+    if let Some(mut nic) = rt.nic.take() {
+        nic.close();
+    }
+    rt.role = "none".to_string();
+    rt.room_code.clear();
+    rt.room_has_pin = false;
+    rt.peers.clear();
+    rt.status_text = "未接入房间".to_string();
+    rt.log("已断开并返回大厅");
+    rt.sync_and_save();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct UpdatePinReq {
+    room_pin: Option<String>,
+}
+
+async fn update_room_pin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdatePinReq>,
+) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
+    let (role, server_url, token, net_id) = {
+        let rt = state.rt.read().await;
+        (
+            rt.role.clone(),
+            rt.config.server_url.clone(),
+            rt.config.token.clone(),
+            rt.config.network_id.clone(),
+        )
+    };
+    if role != "host" {
+        return Err(api_err(StatusCode::FORBIDDEN, "仅创建服务的房主可修改房间密码"));
+    }
+    let url = format!("{}/api/networks/{}/room", server_url, net_id);
+    let resp = state
+        .http
+        .patch(&url)
+        .bearer_auth(&token)
+        .json(&json!({ "room_pin": req.room_pin }))
+        .send()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let st = resp.status();
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if !st.is_success() {
+        let msg = val.get("error").and_then(|v| v.as_str()).unwrap_or("修改密码失败");
+        return Err(api_err(StatusCode::BAD_REQUEST, msg));
+    }
+    let has_pin = val.get("has_pin").and_then(|v| v.as_bool()).unwrap_or(false);
+    state.rt.write().await.room_has_pin = has_pin;
+    Ok(Json(json!({ "ok": true, "has_pin": has_pin })))
+}
+
 async fn update_config(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(cfg): Json<ClientConfigState>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
     let mut rt = state.rt.write().await;
+    if rt.role != "host"
+        && (cfg.subnet_routes != rt.config.subnet_routes
+            || cfg.port_forwards != rt.config.port_forwards)
+    {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "仅创建服务的房主客户端可配置子网申报与端口映射",
+        ));
+    }
     let url = cfg.server_url.clone();
     let stun = cfg.stun_addr.clone();
     rt.config = cfg;
     rt.log(format!("已保存配置 | 信令={} | STUN={}", url, stun));
     rt.sync_and_save();
-    Json(json!({ "ok": true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
-async fn connect(State(state): State<AppState>) -> Result<impl IntoResponse, ApiErr> {
+async fn connect(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
     start_connection_inner(&state.rt)
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn disconnect(State(state): State<AppState>) -> impl IntoResponse {
+async fn disconnect(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
     let mut rt = state.rt.write().await;
     rt.connected = false;
     if let Some(task) = rt.sig_task.take() {
@@ -700,10 +969,11 @@ async fn disconnect(State(state): State<AppState>) -> impl IntoResponse {
     rt.status_text = "已断开".to_string();
     rt.peers.clear();
     rt.log("已断开虚拟组网连接");
-    Json(json!({ "ok": true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
-async fn get_logs(State(state): State<AppState>) -> impl IntoResponse {
+async fn get_logs(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
     let rt = state.rt.read().await;
-    Json(json!({ "logs": rt.logs }))
+    Ok(Json(json!({ "logs": rt.logs })))
 }

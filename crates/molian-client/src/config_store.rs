@@ -28,6 +28,10 @@ pub struct PersistedClientConfig {
     pub network_id: String,
     pub device_id: String,
     pub virtual_ip: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub room_code: String,
     pub subnet_routes: Vec<String>,
     pub port_forwards: Vec<PortForwardRule>,
 }
@@ -50,6 +54,8 @@ impl Default for PersistedClientConfig {
             network_id: String::new(),
             device_id: String::new(),
             virtual_ip: String::new(),
+            role: "none".to_string(),
+            room_code: String::new(),
             subnet_routes: Vec::new(),
             port_forwards: Vec::new(),
         }
