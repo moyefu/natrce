@@ -25,6 +25,7 @@ const status = ref({
   public_key: '',
   config: {
     server_url: 'https://natrce.moyefu.cn',
+    stun_addr: 'stun.moyefu.cn:3478',
     device_name: '',
     preference: 'auto',
     mtu: 1400,
@@ -297,8 +298,12 @@ onUnmounted(() => {
       <div v-if="tab === 'settings'" class="rounded-2xl border border-slate-200 bg-white p-6 space-y-4 dark:border-slate-800 dark:bg-slate-900">
         <div class="grid gap-4 sm:grid-cols-2">
           <div>
-            <label class="mb-1 block text-xs text-slate-500">服务端地址（默认公共服 natrce.moyefu.cn）</label>
+            <label class="mb-1 block text-xs text-slate-500">信令服务端地址（如 https://natrce.moyefu.cn）</label>
             <input v-model="status.config.server_url" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-slate-500">STUN 打洞地址（双域名填 stun.moyefu.cn:3478）</label>
+            <input v-model="status.config.stun_addr" placeholder="留空自动使用信令域名:3478" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700" />
           </div>
           <div>
             <label class="mb-1 block text-xs text-slate-500">本机设备名称</label>

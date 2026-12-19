@@ -1,3 +1,5 @@
+pub mod proxy;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::info;
