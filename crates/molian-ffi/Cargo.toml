@@ -1,0 +1,15 @@
+[package]
+name = "molian-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "molian_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+molian-crypto = { path = "../molian-crypto" }
+molian-proto = { path = "../molian-proto" }
+serde_json.workspace = true
+libc = "0.2"

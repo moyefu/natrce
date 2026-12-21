@@ -7,6 +7,7 @@ members = [
     "crates/molian-tun",
     "crates/molian-server",
     "crates/molian-client",
+    "crates/molian-ffi",
 ]
 
 [workspace.package]

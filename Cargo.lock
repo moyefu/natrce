@@ -1476,6 +1476,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "clap",
  "futures-util",
@@ -1506,6 +1507,16 @@ dependencies = [
  "rand 0.8.8",
  "thiserror",
  "x25519-dalek",
+]
+
+[[package]]
+name = "molian-ffi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "molian-crypto",
+ "molian-proto",
+ "serde_json",
 ]
 
 [[package]]
