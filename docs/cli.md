@@ -15,6 +15,13 @@
 | `--stun` | `MOLIAN_STUN` | `""`（自动发现） | STUN/UDP 打洞反射地址，如 `stun.moyefu.cn:23478` |
 | `--config` | `MOLIAN_CONFIG` | 系统默认配置路径 | 自定义加密配置文件路径 |
 | `--ui-password` | `MOLIAN_UI_PASSWORD` | 无 | 启动时直接写入独立控制台密码 |
+| `--account` | `MOLIAN_ACCOUNT` | 无 | 启动时自动登录的账号（用户名或邮箱） |
+| `--password` | `MOLIAN_PASSWORD` | 无 | 启动时自动登录的密码 |
+| `--auto-host` | `MOLIAN_AUTO_HOST` | `false` | 启动后自动创建/开启房主房间并在终端打印房间号与状态 |
+| `--room-name` | `MOLIAN_ROOM_NAME` | `我的墨连服务` | 自动开房的房间名称 |
+| `--room-mode` | `MOLIAN_ROOM_MODE` | `port_forward` | 自动开房模式：`subnet`（虚拟子网）/ `port_forward`（端口映射） |
+| `--room-pin` | `MOLIAN_ROOM_PIN` | 无 | 自动开房的可选密码（1–32 位字母/数字/特殊符号） |
+| `--cidr` | `MOLIAN_CIDR` | `10.144.0.0/24` | 自动开房的虚拟子网 CIDR |
 
 ### 2. 子命令一览
 
@@ -27,8 +34,8 @@
 | `set-console-password <密码>` | 设置独立控制台访问密码（与账号密码分离） |
 | `clear-console-password` | 清除控制台访问密码，恢复免密访问 |
 | `show-console-password` | 查看当前已设置的控制台访问密码 |
-| `logout` | 退出当前保存的墨连账号登录并关闭无人值守模式 |
-| `info` | 查看本地配置摘要（绑定账号、房间、虚拟 IP、无人值守、是否设密等，已脱敏） |
+| `logout` | 退出当前保存的墨连账号登录并关闭自动重连 |
+| `info` | 查看本地配置摘要（绑定账号、房间、虚拟 IP、自动重连、是否设密等，已脱敏） |
 | `reset-config` | 删除并重置本地 `MLENC1:` 加密配置文件 |
 | `-h` / `--help` | 打印完整命令行帮助 |
 

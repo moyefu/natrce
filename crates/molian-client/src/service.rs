@@ -43,6 +43,21 @@ fn handle_linux_systemd(cmd: &ClientCommand, args: &Args) -> Result<()> {
             if let Some(ref pw) = args.ui_password {
                 exec.push_str(&format!(" --ui-password {}", pw));
             }
+            if let Some(ref acc) = args.account {
+                exec.push_str(&format!(" --account {}", acc));
+            }
+            if let Some(ref pwd) = args.password {
+                exec.push_str(&format!(" --password {}", pwd));
+            }
+            if args.auto_host {
+                exec.push_str(&format!(
+                    " --auto-host --room-name \"{}\" --room-mode {} --cidr {}",
+                    args.room_name, args.room_mode, args.cidr
+                ));
+                if let Some(ref pin) = args.room_pin {
+                    exec.push_str(&format!(" --room-pin {}", pin));
+                }
+            }
             let unit = format!(
                 "[Unit]\nDescription=MoLian (墨连) P2P Client\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
                 exec
@@ -89,6 +104,21 @@ fn handle_windows_schtasks(cmd: &ClientCommand, args: &Args) -> Result<()> {
             }
             if let Some(ref pw) = args.ui_password {
                 tr.push_str(&format!(" --ui-password {}", pw));
+            }
+            if let Some(ref acc) = args.account {
+                tr.push_str(&format!(" --account {}", acc));
+            }
+            if let Some(ref pwd) = args.password {
+                tr.push_str(&format!(" --password {}", pwd));
+            }
+            if args.auto_host {
+                tr.push_str(&format!(
+                    " --auto-host --room-name \"{}\" --room-mode {} --cidr {}",
+                    args.room_name, args.room_mode, args.cidr
+                ));
+                if let Some(ref pin) = args.room_pin {
+                    tr.push_str(&format!(" --room-pin {}", pin));
+                }
             }
             run_cmd(
                 "schtasks",

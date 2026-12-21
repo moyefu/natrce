@@ -574,7 +574,7 @@ onUnmounted(() => {
             :class="status.unattended_enabled ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'"
             :title="status.role === 'host' ? '启动后自动开房' : '启动立即自动重连，主动离开将自动关闭'"
           >
-            {{ status.unattended_enabled ? '无人值守：开' : '无人值守：关' }}
+            {{ status.unattended_enabled ? '自动重连：开' : '自动重连：关' }}
           </button>
           <button @click="refresh" class="rounded-xl border border-slate-200 p-2.5 text-slate-500 hover:bg-slate-50 dark:border-slate-700"><RefreshCw class="h-4 w-4" /></button>
           <button @click="doLeaveRoom" class="flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700">

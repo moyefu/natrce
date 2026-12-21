@@ -57,8 +57,37 @@ pub struct Args {
     #[arg(long, env = "MOLIAN_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
+    /// 启动时直接设置独立控制台密码
     #[arg(long, env = "MOLIAN_UI_PASSWORD", global = true)]
     pub ui_password: Option<String>,
+
+    /// 启动时自动登录的账号（用户名或邮箱）
+    #[arg(long, env = "MOLIAN_ACCOUNT", global = true)]
+    pub account: Option<String>,
+
+    /// 启动时自动登录的密码
+    #[arg(long, env = "MOLIAN_PASSWORD", global = true)]
+    pub password: Option<String>,
+
+    /// 启动后自动创建/开启房主房间（需已登录或同时提供 --account 与 --password）
+    #[arg(long, env = "MOLIAN_AUTO_HOST", default_value_t = false, global = true)]
+    pub auto_host: bool,
+
+    /// 自动开房的房间名称
+    #[arg(long, env = "MOLIAN_ROOM_NAME", default_value = "我的墨连服务", global = true)]
+    pub room_name: String,
+
+    /// 自动开房模式: port_forward (端口映射, 免网卡) | subnet (虚拟子网, 建网卡)
+    #[arg(long, env = "MOLIAN_ROOM_MODE", default_value = "port_forward", global = true)]
+    pub room_mode: String,
+
+    /// 自动开房的可选密码（1-32 位字母/数字/特殊符号，不含空格）
+    #[arg(long, env = "MOLIAN_ROOM_PIN", global = true)]
+    pub room_pin: Option<String>,
+
+    /// 自动开房的虚拟子网 CIDR（默认 10.144.0.0/24）
+    #[arg(long, env = "MOLIAN_CIDR", default_value = "10.144.0.0/24", global = true)]
+    pub cidr: String,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -86,7 +115,7 @@ pub enum ClientCommand {
     ClearConsolePassword,
     /// 查看当前控制台访问密码
     ShowConsolePassword,
-    /// 退出当前保存的墨连账号登录并关闭无人值守
+    /// 退出当前保存的墨连账号登录并关闭自动重连
     Logout,
     /// 查看本地配置摘要（已脱敏）
     Info,
@@ -616,7 +645,7 @@ async fn main() -> Result<()> {
                 cfg.virtual_ip.clear();
                 cfg.unattended_enabled = false;
                 save_config(&config_path, &cfg)?;
-                println!("已退出账号登录并关闭无人值守");
+                println!("已退出账号登录并关闭自动重连");
                 return Ok(());
             }
             ClientCommand::Info => {
@@ -628,7 +657,7 @@ async fn main() -> Result<()> {
                 println!("绑定账号: {}", cfg.user.as_ref().map(|u| u.username.as_str()).unwrap_or("未登录"));
                 println!("角色/房间: {} / {}", cfg.role, if cfg.room_code.is_empty() { "-" } else { &cfg.room_code });
                 println!("虚拟 IP: {}", if cfg.virtual_ip.is_empty() { "-" } else { &cfg.virtual_ip });
-                println!("无人值守: {}", if cfg.unattended_enabled { "开启" } else { "关闭" });
+                println!("自动重连: {}", if cfg.unattended_enabled { "开启" } else { "关闭" });
                 println!("控制台密码: {}", if cfg.console_password.is_empty() { "未设置" } else { "已设置" });
                 return Ok(());
             }
@@ -756,6 +785,161 @@ async fn main() -> Result<()> {
 
     let addr: SocketAddr = args.ui_listen.parse()?;
     info!("墨连 (MoLian) Client Web UI listening on http://{}", addr);
+
+    // 命令行自动登录与自动开房（在启动 Web 面板前完成并打印状态与房间号）
+    if let (Some(acc), Some(pwd)) = (
+        args.account.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        args.password.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        let server_url = state.rt.read().await.config.server_url.trim_end_matches('/').to_string();
+        let login_url = format!("{}/api/auth/login", server_url);
+        match state
+            .http
+            .post(&login_url)
+            .json(&json!({ "account": acc, "password": pwd }))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    let token = val.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let user: Option<SavedUser> = val
+                        .get("user")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    if !token.is_empty() {
+                        let mut rt = state.rt.write().await;
+                        rt.config.token = token;
+                        rt.persisted.user = user.clone();
+                        rt.log(format!("CLI 自动登录成功: {}", acc));
+                        rt.sync_and_save();
+                        info!("CLI 自动登录成功 | 账号={}", acc);
+                    }
+                }
+            }
+            Ok(resp) => {
+                let txt = resp.text().await.unwrap_or_default();
+                tracing::error!("CLI 自动登录失败: {}", txt);
+            }
+            Err(e) => {
+                tracing::error!("CLI 自动登录请求失败 ({}): {}", server_url, e);
+            }
+        }
+    }
+
+    if args.auto_host {
+        let (server_url, token, device_name, public_key) = {
+            let rt = state.rt.read().await;
+            (
+                rt.config.server_url.trim_end_matches('/').to_string(),
+                rt.config.token.clone(),
+                rt.config.device_name.clone(),
+                rt.public_key.clone(),
+            )
+        };
+        if token.is_empty() {
+            tracing::error!("--auto-host 失败：尚未登录，请同时传入 --account 与 --password 或先在 Web 面板登录");
+        } else {
+            let room_mode = if args.room_mode.trim() == "subnet" {
+                "subnet"
+            } else {
+                "port_forward"
+            };
+            let create_url = format!("{}/api/networks", server_url);
+            match state
+                .http
+                .post(&create_url)
+                .bearer_auth(&token)
+                .json(&json!({
+                    "name": args.room_name.trim(),
+                    "cidr": args.cidr.trim(),
+                    "room_mode": room_mode,
+                    "room_pin": args.room_pin,
+                }))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(net) = resp.json::<serde_json::Value>().await {
+                        let net_id = net.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let room_code = net.get("room_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let room_version = net.get("room_version").and_then(|v| v.as_u64()).unwrap_or(1);
+                        let has_pin = net.get("has_pin").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let reused = net.get("reused").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let allow_multi_subnet = net.get("allow_multi_subnet").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if !net_id.is_empty() {
+                            match register_self_device(
+                                &state.http,
+                                &server_url,
+                                &token,
+                                &net_id,
+                                &device_name,
+                                &public_key,
+                            )
+                            .await
+                            {
+                                Ok((device_id, virtual_ip, approval_status)) => {
+                                    let _ = state
+                                        .http
+                                        .post(&create_url)
+                                        .bearer_auth(&token)
+                                        .json(&json!({
+                                            "name": args.room_name.trim(),
+                                            "cidr": args.cidr.trim(),
+                                            "room_mode": room_mode,
+                                            "room_pin": args.room_pin,
+                                            "host_device_id": device_id,
+                                        }))
+                                        .send()
+                                        .await;
+                                    {
+                                        let mut rt = state.rt.write().await;
+                                        rt.role = "host".to_string();
+                                        rt.room_code = room_code.clone();
+                                        rt.room_mode = room_mode.to_string();
+                                        rt.room_version = room_version;
+                                        rt.room_has_pin = has_pin;
+                                        rt.allow_multi_subnet = allow_multi_subnet;
+                                        rt.config.network_id = net_id.clone();
+                                        rt.config.device_id = device_id.clone();
+                                        rt.virtual_ip = virtual_ip.clone();
+                                        rt.log(format!(
+                                            "CLI 自动开房成功（{}）| 房间号={} | 模式={} | 虚拟IP={}",
+                                            if reused { "复用已有房间" } else { "新建房间" },
+                                            room_code,
+                                            room_mode,
+                                            virtual_ip
+                                        ));
+                                        rt.sync_and_save();
+                                    }
+                                    if approval_status == "approved" {
+                                        let _ = start_connection_inner(&state.rt).await;
+                                    }
+                                    println!("========================================================");
+                                    println!(
+                                        "自动开房成功（{}）",
+                                        if reused { "复用已有房间" } else { "新建房间" }
+                                    );
+                                    println!("房间号:   {}", room_code);
+                                    println!("房间模式: {}", room_mode);
+                                    println!("虚拟 IP:  {}", virtual_ip);
+                                    println!("房间密码: {}", if has_pin { "已设置" } else { "无" });
+                                    println!("审批状态: {}", approval_status);
+                                    println!("========================================================");
+                                }
+                                Err(e) => tracing::error!("CLI 自动开房注册设备失败: {}", e),
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let txt = resp.text().await.unwrap_or_default();
+                    tracing::error!("CLI 自动开房失败: {}", txt);
+                }
+                Err(e) => tracing::error!("CLI 自动开房请求失败: {}", e),
+            }
+        }
+    }
+
     let cpw = state.rt.read().await.persisted.console_password.clone();
     if cpw.is_empty() {
         tracing::warn!("未设置控制台密码！任何能访问 http://{} 的人均可直接打开控制台，建议登录后尽快设置", addr);
@@ -1432,7 +1616,7 @@ async fn leave_room(State(state): State<AppState>, headers: HeaderMap) -> Result
     rt.last_ui_activity = std::time::Instant::now();
     rt.peers.clear();
     rt.status_text = "未接入房间".to_string();
-    rt.log("已断开并返回大厅（已自动关闭无人值守）");
+    rt.log("已断开并返回大厅（已自动关闭自动重连）");
     rt.sync_and_save();
     Ok(Json(json!({ "ok": true })))
 }
@@ -1597,11 +1781,11 @@ async fn set_unattended(
     }
     let msg = if req.enabled {
         format!(
-            "已开启无人值守模式 (角色={} / 房间={})",
+            "已开启自动重连模式 (角色={} / 房间={})",
             rt.persisted.unattended_role, rt.persisted.unattended_room_code
         )
     } else {
-        "已关闭无人值守模式".to_string()
+        "已关闭自动重连模式".to_string()
     };
     rt.log(msg);
     rt.sync_and_save();
@@ -1652,7 +1836,7 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
             rt.role = "host".to_string();
             rt.room_code = code.clone();
             rt.room_mode = if mode.is_empty() { "port_forward".to_string() } else { mode };
-            rt.log(format!("无人值守：启动自动恢复房主服务 (房间号 {})", code));
+            rt.log(format!("自动重连：启动自动恢复房主服务 (房间号 {})", code));
         }
         let _ = start_connection_inner(&rt_arc).await;
         return;
@@ -1718,8 +1902,8 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
                     } else {
                         "房间密码已变更"
                     };
-                    rt.status_text = format!("无人值守已停止：{}", reason);
-                    rt.log(format!("无人值守已停止：{}，请重新确认后手动加入房间 {}", reason, room_code));
+                    rt.status_text = format!("自动重连已停止：{}", reason);
+                    rt.log(format!("自动重连已停止：{}，请重新确认后手动加入房间 {}", reason, room_code));
                     rt.sync_and_save();
                     continue;
                 }
@@ -1766,7 +1950,7 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
             rt.config.network_id = net_id;
             rt.config.device_id = device_id;
             rt.virtual_ip = virtual_ip;
-            rt.log(format!("无人值守：已自动重连房间 {} ({})", room_code, status));
+            rt.log(format!("自动重连：已自动重连房间 {} ({})", room_code, status));
             rt.sync_and_save();
             drop(rt);
             if status == "approved" {
