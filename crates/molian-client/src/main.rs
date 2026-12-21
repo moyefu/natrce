@@ -45,7 +45,7 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Option<ClientCommand>,
 
-    #[arg(long, env = "MOLIAN_UI_LISTEN", default_value = "127.0.0.1:28680", global = true)]
+    #[arg(long, env = "MOLIAN_UI_LISTEN", default_value = "0.0.0.0:28680", global = true)]
     pub ui_listen: String,
 
     #[arg(long, env = "MOLIAN_SERVER", default_value = "https://natrce.moyefu.cn", global = true)]

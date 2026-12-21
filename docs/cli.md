@@ -10,7 +10,7 @@
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `--ui-listen` | `MOLIAN_UI_LISTEN` | `127.0.0.1:28680` | 客户端本地 Web 面板监听地址 |
+| `--ui-listen` | `MOLIAN_UI_LISTEN` | `0.0.0.0:28680` | 客户端本地 Web 面板监听地址 |
 | `--server` | `MOLIAN_SERVER` | `https://natrce.moyefu.cn` | 墨连信令服务端地址 |
 | `--stun` | `MOLIAN_STUN` | `""`（自动发现） | STUN/UDP 打洞反射地址，如 `stun.moyefu.cn:23478` |
 | `--config` | `MOLIAN_CONFIG` | 系统默认配置路径 | 自定义加密配置文件路径 |

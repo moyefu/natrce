@@ -73,6 +73,6 @@
    ```
 2. **客户端**：
    ```bash
-   ./molian-client --server https://natrce.moyefu.cn --stun stun.moyefu.cn:23478 --ui-listen 127.0.0.1:28680
+   ./molian-client --server https://natrce.moyefu.cn --stun stun.moyefu.cn:23478 --ui-listen 0.0.0.0:28680
    ```
    浏览器打开 `http://127.0.0.1:28680` 登录账号，在 **组网大厅** 中一键开房或输入 8 位房间号加入即可。

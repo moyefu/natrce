@@ -164,10 +164,10 @@ docker compose up -d
 ### Linux / Windows 桌面
 ```bash
 # 连接公共双域名服务器
-./molian-client --server https://natrce.moyefu.cn --stun stun.moyefu.cn:23478 --ui-listen 127.0.0.1:28680
+./molian-client --server https://natrce.moyefu.cn --stun stun.moyefu.cn:23478 --ui-listen 0.0.0.0:28680
 
 # 以管理员权限安装开机自启（Windows 自动注册计划任务 MoLianClient）
-./molian-client install --server https://natrce.moyefu.cn --stun stun.moyefu.cn:23478 --ui-listen 127.0.0.1:28680
+./molian-client install --server https://natrce.moyefu.cn --stun stun.moyefu.cn:23478 --ui-listen 0.0.0.0:28680
 ```
 打开 `http://127.0.0.1:28680` 登录账号进入「组网大厅」。
 - 若创建/加入的是 **虚拟子网模式（`subnet`）**，Windows 需要管理员权限、Linux 需要 `root` 或 `CAP_NET_ADMIN` 来创建 `tun-rs` 虚拟网卡。
