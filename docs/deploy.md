@@ -132,7 +132,7 @@ journalctl -u molian-server -n 30 --no-pager
 
 ### 方式 4：Docker / Docker Compose 部署
 
-仓库内置 [Dockerfile.server](../Dockerfile.server)、[Dockerfile.client](../Dockerfile.client) 与 [docker-compose.yml](../docker-compose.yml)，推送 `v*` tag 后会自动发布镜像至 GHCR：
+仓库内置 [Dockerfile.server](../Dockerfile.server)、[Dockerfile.client](../Dockerfile.client) 与 [docker-compose.yml](../docker-compose.yml)，可直接拉取预构建镜像启动：
 
 - 服务端：`ghcr.io/moyefu/natrce-server:latest`
 - 客户端：`ghcr.io/moyefu/natrce-client:latest`

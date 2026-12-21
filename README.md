@@ -23,7 +23,7 @@
   - 客户端本地配置 `molian-client.json` 使用 `MLENC1:` + `ChaCha20-Poly1305` 加密，密钥绑定本机机器指纹，复制到他人电脑无法解密。
   - 独立于账号密码的 **UI 控制台密码**：未设置时可直接访问并在顶部与终端输出风险警告；设置后访问面板须解锁。
 - **完整 CLI 与自启服务**：内置 `install` / `uninstall` / `start` / `stop` / `restart` / `status`（Linux `systemd` / Windows `schtasks` 计划任务），以及密码管理、登出、配置重置、服务端管理员密码重置等命令。
-- **全平台发布**：GitHub Actions 在推送 `v*` 标签时自动构建 Linux 多架构静态二进制（`x86_64` / `aarch64` / `armv7` / `mips` / `mipsel`）、Windows、macOS（Intel & Apple Silicon）、Android APK 与 GHCR Docker 镜像。
+- **全平台支持**：提供 Linux 多架构静态二进制（`x86_64` / `aarch64` / `armv7` / `mips` / `mipsel`）、Windows、macOS（Intel & Apple Silicon）、Android APK 与 Docker 镜像。
 
 ---
 

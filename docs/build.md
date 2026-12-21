@@ -85,9 +85,9 @@ chmod +x scripts/build-cross.sh
 
 ---
 
-## 五、Android 与全平台 GitHub Actions 自动发布
+## 五、Android 与多平台构建说明
 
-仓库内置 [.github/workflows/release.yml](../.github/workflows/release.yml)，推送形如 `v0.3.0` 的标签即可自动构建并发布 Release：
+仓库已内置 [mobile/android](../mobile/android) 工程及 [.github/workflows/release.yml](../.github/workflows/release.yml) 自动化构建配置，支持产物包括：
 
 - Linux `musl` 全静态：`x86_64`、`aarch64`、`armv7`、`mips`、`mipsel`
 - Windows：`x86_64-pc-windows-msvc`（`.exe`）
