@@ -176,7 +176,7 @@ jobs:
           path: molian-android.apk
 
   docker-publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -186,27 +186,41 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Extract tag version
+      - name: Extract Docker tags
         id: meta
-        run: echo "ver=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME}"
+            {
+              echo "server_tags<<EOF"
+              echo "ghcr.io/moyefu/natrce-server:${ver}"
+              echo "ghcr.io/moyefu/natrce-server:latest"
+              echo "EOF"
+              echo "client_tags<<EOF"
+              echo "ghcr.io/moyefu/natrce-client:${ver}"
+              echo "ghcr.io/moyefu/natrce-client:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "server_tags=ghcr.io/moyefu/natrce-server:latest"
+              echo "client_tags=ghcr.io/moyefu/natrce-client:latest"
+            } >> "$GITHUB_OUTPUT"
+          fi
       - name: Build and push molian-server image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.server
           push: true
-          tags: |
-            ghcr.io/moyefu/natrce-server:${{ steps.meta.outputs.ver }}
-            ghcr.io/moyefu/natrce-server:latest
+          tags: ${{ steps.meta.outputs.server_tags }}
       - name: Build and push molian-client image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.client
           push: true
-          tags: |
-            ghcr.io/moyefu/natrce-client:${{ steps.meta.outputs.ver }}
-            ghcr.io/moyefu/natrce-client:latest
+          tags: ${{ steps.meta.outputs.client_tags }}
 
   release:
     needs: [build-binaries, build-android, build-mips]
