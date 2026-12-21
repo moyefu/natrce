@@ -748,14 +748,34 @@ async fn create_network(
                 .await
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
         };
+        let existing_pin: (Option<String>, String) =
+            sqlx::query_as("SELECT room_pin_hash, cidr FROM networks WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or((None, "10.144.0.0/24".to_string()));
+        // 仅当调用方显式传入 room_pin 字段时才更新密码（防止仅回写 host_device_id 时误清空密码）
+        let next_pin = if req.room_pin.is_some() {
+            pin_hash.clone()
+        } else {
+            existing_pin.0
+        };
+        let next_cidr = req
+            .cidr
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing_pin.1)
+            .to_string();
+
         sqlx::query(
             "UPDATE networks SET name = ?, cidr = ?, room_code = ?, room_mode = ?, room_pin_hash = ?, host_device_id = COALESCE(?, host_device_id), require_approval = ? WHERE id = ?",
         )
         .bind(req.name.trim())
-        .bind(&cidr)
+        .bind(&next_cidr)
         .bind(&room_code)
         .bind(room_mode)
-        .bind(&pin_hash)
+        .bind(&next_pin)
         .bind(&req.host_device_id)
         .bind(require_approval)
         .bind(&id)
@@ -773,10 +793,10 @@ async fn create_network(
         return Ok(Json(json!({
             "id": id,
             "name": req.name.trim(),
-            "cidr": cidr,
+            "cidr": next_cidr,
             "room_code": room_code,
             "room_mode": room_mode,
-            "has_pin": pin_hash.is_some(),
+            "has_pin": next_pin.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
             "allow_multi_subnet": cur_multi.0 != 0,
             "reused": true,
         })));

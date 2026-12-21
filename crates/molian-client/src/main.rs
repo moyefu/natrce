@@ -905,7 +905,7 @@ async fn create_room(
     .await
     .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
 
-    // 回写 host_device_id 便于服务端准确判断房主在线状态
+    // 回写 host_device_id 便于服务端准确判断房主在线状态（保留 room_pin 避免旧版服务端覆盖清空）
     let _ = state
         .http
         .post(&url)
@@ -913,6 +913,7 @@ async fn create_room(
         .json(&json!({
             "name": req.name.trim(),
             "room_mode": room_mode,
+            "room_pin": req.room_pin,
             "host_device_id": device_id,
         }))
         .send()
