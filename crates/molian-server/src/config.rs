@@ -34,9 +34,9 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ServiceCommand {
-    /// 安装为系统服务（Linux systemd / Windows sc）并启动
+    /// 安装为系统开机自启服务并启动（Linux systemd / Windows 计划任务）
     Install,
-    /// 卸载系统服务
+    /// 卸载系统开机自启服务
     Uninstall,
     /// 启动系统服务
     Start,
@@ -48,6 +48,15 @@ pub enum ServiceCommand {
     Status,
     /// 前台运行服务端（默认行为，不加子命令时等价）
     Run,
+    /// 重置指定账号（用户名或邮箱）的登录密码
+    ResetAdmin {
+        /// 用户名或邮箱
+        account: String,
+        /// 新密码
+        password: String,
+    },
+    /// 查看服务端配置与数据库统计摘要
+    Info,
 }
 
 impl ServerConfig {

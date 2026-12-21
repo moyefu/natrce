@@ -61,13 +61,35 @@ pub struct Args {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ClientCommand {
+    /// 安装为系统开机自启服务并启动（Linux systemd / Windows 计划任务）
     Install,
+    /// 卸载系统开机自启服务
     Uninstall,
+    /// 启动系统服务
     Start,
+    /// 停止系统服务
     Stop,
+    /// 重启系统服务
     Restart,
+    /// 查看系统服务运行状态
     Status,
+    /// 前台运行客户端（默认行为）
     Run,
+    /// 设置独立控制台访问密码
+    SetConsolePassword {
+        /// 新的控制台密码
+        password: String,
+    },
+    /// 清除独立控制台访问密码（恢复免密访问）
+    ClearConsolePassword,
+    /// 查看当前控制台访问密码
+    ShowConsolePassword,
+    /// 退出当前保存的墨连账号登录并关闭无人值守
+    Logout,
+    /// 查看本地配置摘要（已脱敏）
+    Info,
+    /// 重置并清空本地加密配置文件
+    ResetConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,13 +450,79 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let config_path = args.config.clone().unwrap_or_else(default_config_path);
+
     if let Some(ref cmd) = args.command {
-        if !matches!(cmd, ClientCommand::Run) {
-            return handle_service_command(cmd, &args);
+        match cmd {
+            ClientCommand::Install
+            | ClientCommand::Uninstall
+            | ClientCommand::Start
+            | ClientCommand::Stop
+            | ClientCommand::Restart
+            | ClientCommand::Status => {
+                return handle_service_command(cmd, &args);
+            }
+            ClientCommand::SetConsolePassword { password } => {
+                let mut cfg = load_config(&config_path);
+                cfg.console_password = password.trim().to_string();
+                save_config(&config_path, &cfg)?;
+                println!("已更新控制台访问密码为: {}", cfg.console_password);
+                return Ok(());
+            }
+            ClientCommand::ClearConsolePassword => {
+                let mut cfg = load_config(&config_path);
+                cfg.console_password.clear();
+                save_config(&config_path, &cfg)?;
+                println!("已清除控制台访问密码（当前可免密访问面板，建议尽快重新设置）");
+                return Ok(());
+            }
+            ClientCommand::ShowConsolePassword => {
+                let cfg = load_config(&config_path);
+                if cfg.console_password.is_empty() {
+                    println!("当前未设置控制台访问密码（免密模式）");
+                } else {
+                    println!("当前控制台访问密码: {}", cfg.console_password);
+                }
+                return Ok(());
+            }
+            ClientCommand::Logout => {
+                let mut cfg = load_config(&config_path);
+                cfg.token.clear();
+                cfg.network_id.clear();
+                cfg.device_id.clear();
+                cfg.user = None;
+                cfg.role = "none".to_string();
+                cfg.room_code.clear();
+                cfg.virtual_ip.clear();
+                cfg.unattended_enabled = false;
+                save_config(&config_path, &cfg)?;
+                println!("已退出账号登录并关闭无人值守");
+                return Ok(());
+            }
+            ClientCommand::Info => {
+                let cfg = load_config(&config_path);
+                println!("配置文件: {}", config_path.display());
+                println!("信令地址: {}", cfg.server_url);
+                println!("STUN 地址: {}", if cfg.stun_addr.is_empty() { "自动发现" } else { &cfg.stun_addr });
+                println!("设备名称: {}", cfg.device_name);
+                println!("绑定账号: {}", cfg.user.as_ref().map(|u| u.username.as_str()).unwrap_or("未登录"));
+                println!("角色/房间: {} / {}", cfg.role, if cfg.room_code.is_empty() { "-" } else { &cfg.room_code });
+                println!("虚拟 IP: {}", if cfg.virtual_ip.is_empty() { "-" } else { &cfg.virtual_ip });
+                println!("无人值守: {}", if cfg.unattended_enabled { "开启" } else { "关闭" });
+                println!("控制台密码: {}", if cfg.console_password.is_empty() { "未设置" } else { "已设置" });
+                return Ok(());
+            }
+            ClientCommand::ResetConfig => {
+                if config_path.exists() {
+                    std::fs::remove_file(&config_path)?;
+                }
+                println!("已重置并删除本地配置: {}", config_path.display());
+                return Ok(());
+            }
+            ClientCommand::Run => {}
         }
     }
 
-    let config_path = args.config.clone().unwrap_or_else(default_config_path);
     let mut persisted = load_config(&config_path);
 
     if !args.stun.trim().is_empty() {

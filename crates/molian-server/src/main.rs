@@ -33,8 +33,58 @@ async fn main() -> Result<()> {
 
     let cfg = ServerConfig::parse();
     if let Some(ref cmd) = cfg.command {
-        if !matches!(cmd, ServiceCommand::Run) {
-            return handle_service_command(cmd, &cfg);
+        match cmd {
+            ServiceCommand::Install
+            | ServiceCommand::Uninstall
+            | ServiceCommand::Start
+            | ServiceCommand::Stop
+            | ServiceCommand::Restart
+            | ServiceCommand::Status => {
+                return handle_service_command(cmd, &cfg);
+            }
+            ServiceCommand::ResetAdmin { account, password } => {
+                let pool = init_pool(&cfg.db).await?;
+                let hash = crate::auth::hash_password(password.trim())?;
+                let res = sqlx::query(
+                    "UPDATE users SET password_hash = ?1 WHERE username = ?2 OR email = ?2",
+                )
+                .bind(&hash)
+                .bind(account.trim())
+                .execute(&pool)
+                .await?;
+                if res.rows_affected() == 0 {
+                    anyhow::bail!("未找到账号: {}", account.trim());
+                }
+                println!("已重置账号 {} 的登录密码", account.trim());
+                return Ok(());
+            }
+            ServiceCommand::Info => {
+                let pool = init_pool(&cfg.db).await?;
+                let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or((0,));
+                let room_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM networks")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or((0,));
+                println!("数据库文件: {}", cfg.db);
+                println!("运行模式: {}", cfg.server_mode().as_str());
+                println!("HTTP/WS 监听: {}", cfg.listen);
+                println!("STUN UDP 端口: {}", cfg.udp_port);
+                println!(
+                    "STUN 域名/IP: {}",
+                    if cfg.stun_host.trim().is_empty() {
+                        "同源主机"
+                    } else {
+                        cfg.stun_host.trim()
+                    }
+                );
+                println!("注册用户数: {}", user_count.0);
+                println!("房间/网络数: {}", room_count.0);
+                return Ok(());
+            }
+            ServiceCommand::Run => {}
         }
     }
     let forced_mode = cfg.server_mode();

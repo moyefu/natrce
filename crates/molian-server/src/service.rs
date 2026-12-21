@@ -4,6 +4,8 @@ use std::process::Command;
 use crate::config::{ServerConfig, ServiceCommand};
 
 const SERVICE_NAME: &str = "molian-server";
+#[cfg(target_os = "windows")]
+const TASK_NAME: &str = "MoLianServer";
 
 pub fn handle_service_command(cmd: &ServiceCommand, cfg: &ServerConfig) -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -13,7 +15,7 @@ pub fn handle_service_command(cmd: &ServiceCommand, cfg: &ServerConfig) -> Resul
 
     #[cfg(target_os = "windows")]
     {
-        return handle_windows_sc(cmd, cfg);
+        return handle_windows_schtasks(cmd, cfg);
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -83,16 +85,16 @@ fn handle_linux_systemd(cmd: &ServiceCommand, cfg: &ServerConfig) -> Result<()> 
                 .status();
             Ok(())
         }
-        ServiceCommand::Run => Ok(()),
+        _ => Ok(()),
     }
 }
 
 #[cfg(target_os = "windows")]
-fn handle_windows_sc(cmd: &ServiceCommand, cfg: &ServerConfig) -> Result<()> {
+fn handle_windows_schtasks(cmd: &ServiceCommand, cfg: &ServerConfig) -> Result<()> {
     match cmd {
         ServiceCommand::Install => {
             let exe = std::env::current_exe()?;
-            let mut bin_path = format!(
+            let mut tr = format!(
                 "\"{}\" run --mode {} --listen {} --udp-port {} --db {}",
                 exe.display(),
                 cfg.mode,
@@ -101,25 +103,38 @@ fn handle_windows_sc(cmd: &ServiceCommand, cfg: &ServerConfig) -> Result<()> {
                 cfg.db
             );
             if !cfg.stun_host.trim().is_empty() {
-                bin_path.push_str(&format!(" --stun-host {}", cfg.stun_host.trim()));
+                tr.push_str(&format!(" --stun-host {}", cfg.stun_host.trim()));
             }
-            println!("提示：Windows 原生服务建议使用 NSSM 或以管理员权限执行：");
-            println!("  sc create {} binPath= \"{}\" start= auto", SERVICE_NAME, bin_path);
-            println!("  sc start {}", SERVICE_NAME);
+            run_cmd(
+                "schtasks",
+                &[
+                    "/Create", "/TN", TASK_NAME, "/SC", "ONSTART", "/RL", "HIGHEST", "/F", "/TR",
+                    &tr,
+                ],
+            )?;
+            let _ = Command::new("schtasks").args(["/Run", "/TN", TASK_NAME]).status();
+            println!("已创建 Windows 开机自启计划任务 {} 并尝试启动", TASK_NAME);
             Ok(())
         }
-        ServiceCommand::Uninstall => run_cmd("sc", &["delete", SERVICE_NAME]),
-        ServiceCommand::Start => run_cmd("sc", &["start", SERVICE_NAME]),
-        ServiceCommand::Stop => run_cmd("sc", &["stop", SERVICE_NAME]),
+        ServiceCommand::Uninstall => {
+            let _ = Command::new("schtasks").args(["/End", "/TN", TASK_NAME]).status();
+            run_cmd("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"])?;
+            println!("已卸载 Windows 计划任务 {}", TASK_NAME);
+            Ok(())
+        }
+        ServiceCommand::Start => run_cmd("schtasks", &["/Run", "/TN", TASK_NAME]),
+        ServiceCommand::Stop => run_cmd("schtasks", &["/End", "/TN", TASK_NAME]),
         ServiceCommand::Restart => {
-            let _ = run_cmd("sc", &["stop", SERVICE_NAME]);
-            run_cmd("sc", &["start", SERVICE_NAME])
+            let _ = Command::new("schtasks").args(["/End", "/TN", TASK_NAME]).status();
+            run_cmd("schtasks", &["/Run", "/TN", TASK_NAME])
         }
         ServiceCommand::Status => {
-            let _ = Command::new("sc").args(["query", SERVICE_NAME]).status();
+            let _ = Command::new("schtasks")
+                .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
+                .status();
             Ok(())
         }
-        ServiceCommand::Run => Ok(()),
+        _ => Ok(()),
     }
 }
 

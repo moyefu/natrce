@@ -4,6 +4,8 @@ use std::process::Command;
 use crate::{Args, ClientCommand};
 
 const SERVICE_NAME: &str = "molian-client";
+#[cfg(target_os = "windows")]
+const TASK_NAME: &str = "MoLianClient";
 
 pub fn handle_service_command(cmd: &ClientCommand, args: &Args) -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -13,7 +15,7 @@ pub fn handle_service_command(cmd: &ClientCommand, args: &Args) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        return handle_windows_sc(cmd, args);
+        return handle_windows_schtasks(cmd, args);
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -48,14 +50,14 @@ fn handle_linux_systemd(cmd: &ClientCommand, args: &Args) -> Result<()> {
             std::fs::write(&unit_path, unit)?;
             run_cmd("systemctl", &["daemon-reload"])?;
             run_cmd("systemctl", &["enable", "--now", SERVICE_NAME])?;
-            println!("已安装并启动服务 {} ({})", SERVICE_NAME, unit_path);
+            println!("已安装并启动开机自启服务 {} ({})", SERVICE_NAME, unit_path);
             Ok(())
         }
         ClientCommand::Uninstall => {
             let _ = run_cmd("systemctl", &["disable", "--now", SERVICE_NAME]);
             let _ = std::fs::remove_file(&unit_path);
             let _ = run_cmd("systemctl", &["daemon-reload"]);
-            println!("已卸载服务 {}", SERVICE_NAME);
+            println!("已卸载开机自启服务 {}", SERVICE_NAME);
             Ok(())
         }
         ClientCommand::Start => run_cmd("systemctl", &["start", SERVICE_NAME]),
@@ -67,41 +69,57 @@ fn handle_linux_systemd(cmd: &ClientCommand, args: &Args) -> Result<()> {
                 .status();
             Ok(())
         }
-        ClientCommand::Run => Ok(()),
+        _ => Ok(()),
     }
 }
 
 #[cfg(target_os = "windows")]
-fn handle_windows_sc(cmd: &ClientCommand, args: &Args) -> Result<()> {
+fn handle_windows_schtasks(cmd: &ClientCommand, args: &Args) -> Result<()> {
     match cmd {
         ClientCommand::Install => {
             let exe = std::env::current_exe()?;
-            let mut bin_path = format!(
+            let mut tr = format!(
                 "\"{}\" run --server {} --ui-listen {}",
                 exe.display(),
                 args.server,
                 args.ui_listen
             );
             if !args.stun.trim().is_empty() {
-                bin_path.push_str(&format!(" --stun {}", args.stun.trim()));
+                tr.push_str(&format!(" --stun {}", args.stun.trim()));
             }
-            println!("提示：Windows 原生服务建议使用 NSSM 或以管理员权限执行：");
-            println!("  sc create {} binPath= \"{}\" start= auto", SERVICE_NAME, bin_path);
-            println!("  sc start {}", SERVICE_NAME);
+            if let Some(ref pw) = args.ui_password {
+                tr.push_str(&format!(" --ui-password {}", pw));
+            }
+            run_cmd(
+                "schtasks",
+                &[
+                    "/Create", "/TN", TASK_NAME, "/SC", "ONSTART", "/RL", "HIGHEST", "/F", "/TR",
+                    &tr,
+                ],
+            )?;
+            let _ = Command::new("schtasks").args(["/Run", "/TN", TASK_NAME]).status();
+            println!("已创建 Windows 开机自启计划任务 {} 并尝试启动", TASK_NAME);
             Ok(())
         }
-        ClientCommand::Uninstall => run_cmd("sc", &["delete", SERVICE_NAME]),
-        ClientCommand::Start => run_cmd("sc", &["start", SERVICE_NAME]),
-        ClientCommand::Stop => run_cmd("sc", &["stop", SERVICE_NAME]),
+        ClientCommand::Uninstall => {
+            let _ = Command::new("schtasks").args(["/End", "/TN", TASK_NAME]).status();
+            run_cmd("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"])?;
+            println!("已卸载 Windows 计划任务 {}", TASK_NAME);
+            Ok(())
+        }
+        ClientCommand::Start => run_cmd("schtasks", &["/Run", "/TN", TASK_NAME]),
+        ClientCommand::Stop => run_cmd("schtasks", &["/End", "/TN", TASK_NAME]),
         ClientCommand::Restart => {
-            let _ = run_cmd("sc", &["stop", SERVICE_NAME]);
-            run_cmd("sc", &["start", SERVICE_NAME])
+            let _ = Command::new("schtasks").args(["/End", "/TN", TASK_NAME]).status();
+            run_cmd("schtasks", &["/Run", "/TN", TASK_NAME])
         }
         ClientCommand::Status => {
-            let _ = Command::new("sc").args(["query", SERVICE_NAME]).status();
+            let _ = Command::new("schtasks")
+                .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
+                .status();
             Ok(())
         }
-        ClientCommand::Run => Ok(()),
+        _ => Ok(()),
     }
 }
 
