@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "molian-client"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "molian-crypto"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "molian-ffi"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "jni",
  "libc",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "molian-nat"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "bytes",
  "molian-proto",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "molian-proto"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "bytes",
  "chrono",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "molian-server"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "molian-tun"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
