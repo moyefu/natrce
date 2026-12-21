@@ -2,6 +2,7 @@ pub mod proxy;
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -42,7 +43,7 @@ impl Default for TunConfig {
 /// 跨平台真实虚拟网卡封装（基于 tun-rs：Linux /dev/net/tun、Windows Wintun、macOS utun）
 pub struct VirtualNic {
     pub config: TunConfig,
-    device: Option<tun_rs::SyncDevice>,
+    device: Option<Arc<tun_rs::SyncDevice>>,
 }
 
 impl VirtualNic {
@@ -69,7 +70,7 @@ impl VirtualNic {
                 );
                 Ok(Self {
                     config,
-                    device: Some(dev),
+                    device: Some(Arc::new(dev)),
                 })
             }
             Err(e) => {
@@ -94,6 +95,11 @@ impl VirtualNic {
 
     pub fn is_active(&self) -> bool {
         self.device.is_some()
+    }
+
+    /// 克隆底层 SyncDevice 句柄，供数据面收发线程并行使用
+    pub fn device_handle(&self) -> Option<Arc<tun_rs::SyncDevice>> {
+        self.device.clone()
     }
 
     pub fn close(&mut self) {
