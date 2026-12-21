@@ -487,11 +487,10 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 .parse::<Ipv4Addr>()
                                 .ok()
                                 .and_then(|ip| map.values().find(|s| s.virtual_ip == ip).map(|s| s.device_id.clone()))
-                                .or_else(|| map.values().next().map(|s| s.device_id.clone()))
                         };
                         let Some(target_dev_id) = target_dev else {
-                            let _ = ack_tx.send(Err("未找到在线目标节点".to_string()));
-                            let _ = close_tx.send(Some("未找到在线目标节点".to_string()));
+                            let _ = ack_tx.send(Err("未找到目标虚拟 IP 对应的在线节点".to_string()));
+                            let _ = close_tx.send(Some("未找到目标虚拟 IP 对应的在线节点".to_string()));
                             continue;
                         };
                         fwd_streams.write().await.insert(
@@ -534,7 +533,6 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 .parse::<Ipv4Addr>()
                                 .ok()
                                 .and_then(|ip| map.values().find(|s| s.virtual_ip == ip).map(|s| s.device_id.clone()))
-                                .or_else(|| map.values().next().map(|s| s.device_id.clone()))
                         };
                         if let Some(target_dev_id) = target_dev {
                             let mut out = Vec::with_capacity(4 + payload.len());
@@ -564,7 +562,6 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 .parse::<Ipv4Addr>()
                                 .ok()
                                 .and_then(|ip| map.values().find(|s| s.virtual_ip == ip).map(|s| s.device_id.clone()))
-                                .or_else(|| map.values().next().map(|s| s.device_id.clone()))
                         };
                         if let Some(target_dev_id) = target_dev {
                             let _ = send_encrypted_to_peer(
