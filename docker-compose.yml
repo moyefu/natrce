@@ -1,0 +1,46 @@
+services:
+  molian-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    image: ghcr.io/moyefu/natrce-server:latest
+    container_name: molian-server
+    restart: unless-stopped
+    ports:
+      - "28681:28681/tcp"
+      - "23478:23478/udp"
+    volumes:
+      - ./data/server:/data
+    command:
+      [
+        "run",
+        "--mode", "public",
+        "--listen", "0.0.0.0:28681",
+        "--udp-port", "23478",
+        "--stun-host", "stun.moyefu.cn",
+        "--db", "/data/molian-server.db"
+      ]
+
+  molian-client:
+    build:
+      context: .
+      dockerfile: Dockerfile.client
+    image: ghcr.io/moyefu/natrce-client:latest
+    container_name: molian-client
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "28680:28680/tcp"
+    volumes:
+      - ./data/client:/data
+    command:
+      [
+        "run",
+        "--server", "https://natrce.moyefu.cn",
+        "--stun", "stun.moyefu.cn:23478",
+        "--ui-listen", "0.0.0.0:28680",
+        "--config", "/data/molian-client.json"
+      ]

@@ -1,0 +1,28 @@
+# Stage 1: Build Client Web UI
+FROM node:22-alpine AS ui-builder
+WORKDIR /ui
+COPY web/client-ui/package*.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/client-ui/ ./
+RUN npm run build
+
+# Stage 2: Build Rust client binary
+FROM rust:bookworm AS rust-builder
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY --from=ui-builder /ui/dist ./web/client-ui/dist
+RUN mkdir -p web/server-ui/dist && touch web/server-ui/dist/index.html
+RUN cargo build --release -p molian-client
+
+# Stage 3: Minimal runtime image
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates iproute2 && rm -rf /var/lib/apt/lists/*
+WORKDIR /data
+COPY --from=rust-builder /workspace/target/release/molian-client /usr/local/bin/molian-client
+
+EXPOSE 28680/tcp
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/local/bin/molian-client"]
+CMD ["run", "--server", "https://natrce.moyefu.cn", "--stun", "stun.moyefu.cn:23478", "--ui-listen", "0.0.0.0:28680", "--config", "/data/molian-client.json"]

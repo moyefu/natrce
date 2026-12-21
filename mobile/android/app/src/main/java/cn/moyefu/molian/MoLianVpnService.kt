@@ -48,4 +48,5 @@ object NativeBridge {
     external fun startVpn(tunFd: Int, serverUrl: String, roomCode: String): Int
     external fun stopVpn()
     external fun isRunning(): Boolean
+    external fun generatePublicKey(): String
 }

@@ -1,0 +1,28 @@
+# Stage 1: Build Server Web UI
+FROM node:22-alpine AS ui-builder
+WORKDIR /ui
+COPY web/server-ui/package*.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/server-ui/ ./
+RUN npm run build
+
+# Stage 2: Build Rust server binary
+FROM rust:bookworm AS rust-builder
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY --from=ui-builder /ui/dist ./web/server-ui/dist
+RUN mkdir -p web/client-ui/dist && touch web/client-ui/dist/index.html
+RUN cargo build --release -p molian-server
+
+# Stage 3: Minimal runtime image
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /data
+COPY --from=rust-builder /workspace/target/release/molian-server /usr/local/bin/molian-server
+
+EXPOSE 28681/tcp 3478/udp
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/local/bin/molian-server"]
+CMD ["run", "--mode", "self_hosted", "--listen", "0.0.0.0:28681", "--udp-port", "3478", "--db", "/data/molian-server.db"]

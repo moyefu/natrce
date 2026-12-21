@@ -126,6 +126,20 @@ journalctl -u molian-server -n 30 --no-pager
 
 ---
 
+### 方式 4：Docker / Docker Compose 部署（最省心）
+
+仓库内置 [Dockerfile.server](../Dockerfile.server)、[Dockerfile.client](../Dockerfile.client) 与 [docker-compose.yml](../docker-compose.yml)，推送 `v*` tag 后会自动发布镜像至 GHCR：
+
+- 服务端：`ghcr.io/moyefu/natrce-server:latest`
+- 客户端：`ghcr.io/moyefu/natrce-client:latest`
+
+```bash
+# 一键启动（按需编辑 docker-compose.yml 里的 --mode 与端口）
+docker compose up -d
+```
+
+---
+
 ## 四、首次初始化管理员
 
 1. 查看服务端日志中的一次性 `Setup Token`：

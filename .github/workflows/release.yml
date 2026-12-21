@@ -1,0 +1,179 @@
+name: Release All Platforms & Docker
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Server UI
+        run: cd web/server-ui && npm ci && npm run build
+      - name: Build Client UI
+        run: cd web/client-ui && npm ci && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dists
+          path: |
+            web/server-ui/dist
+            web/client-ui/dist
+
+  build-binaries:
+    needs: build-web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+            bins: "molian-server molian-client"
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+            bins: "molian-server molian-client"
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-latest
+            use_cross: true
+            bins: "molian-client"
+          - target: mips-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+            bins: "molian-client"
+          - target: mipsel-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+            bins: "molian-client"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_cross: false
+            bins: "molian-server.exe molian-client.exe"
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            use_cross: false
+            bins: "molian-server molian-client"
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            use_cross: false
+            bins: "molian-server molian-client"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dists
+          path: .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cross (Linux musl)
+        if: matrix.use_cross
+        run: cargo install cross --locked
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -e
+          mkdir -p out
+          for bin in ${{ matrix.bins }}; do
+            pkg="${bin%.exe}"
+            if [ "${{ matrix.use_cross }}" = "true" ]; then
+              cross build --release --target "${{ matrix.target }}" -p "$pkg"
+            else
+              cargo build --release --target "${{ matrix.target }}" -p "$pkg"
+            fi
+            ext=""
+            if [[ "$bin" == *.exe ]]; then ext=".exe"; fi
+            cp "target/${{ matrix.target }}/release/$bin" "out/${pkg}-${{ matrix.target }}${ext}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: out/*
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Install cargo-ndk & build libmolian_ffi.so
+        run: |
+          cargo install cargo-ndk --locked
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o mobile/android/app/src/main/jniLibs build --release -p molian-ffi
+      - name: Build Android APK
+        working-directory: mobile/android
+        run: |
+          gradle --no-daemon assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../../molian-android-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: molian-android-debug.apk
+
+  docker-publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract tag version
+        id: meta
+        run: echo "ver=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+      - name: Build and push molian-server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.server
+          push: true
+          tags: |
+            ghcr.io/moyefu/natrce-server:${{ steps.meta.outputs.ver }}
+            ghcr.io/moyefu/natrce-server:latest
+      - name: Build and push molian-client image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.client
+          push: true
+          tags: |
+            ghcr.io/moyefu/natrce-client:${{ steps.meta.outputs.ver }}
+            ghcr.io/moyefu/natrce-client:latest
+
+  release:
+    needs: [build-binaries, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Flatten release files
+        run: |
+          mkdir -p release-files
+          find artifacts -type f -exec cp {} release-files/ \;
+          ls -lh release-files/
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*
