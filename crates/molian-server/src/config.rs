@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use molian_proto::ServerMode;
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "molian-server", about = "墨连 (MoLian) P2P 信令与控制面板服务端")]
+#[command(name = "molian-server", version, about = "墨连 (MoLian) P2P 信令与控制面板服务端")]
 pub struct ServerConfig {
     #[command(subcommand)]
     pub command: Option<ServiceCommand>,
@@ -46,6 +46,8 @@ pub enum ServiceCommand {
     Restart,
     /// 查看系统服务运行状态
     Status,
+    /// 查看服务端版本与构建平台信息
+    Version,
     /// 前台运行服务端（默认行为，不加子命令时等价）
     Run,
     /// 重置指定账号（用户名或邮箱）的登录密码

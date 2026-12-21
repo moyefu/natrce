@@ -84,6 +84,15 @@ async fn main() -> Result<()> {
                 println!("房间/网络数: {}", room_count.0);
                 return Ok(());
             }
+            ServiceCommand::Version => {
+                println!(
+                    "molian-server v{} ({}/{})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
+                return Ok(());
+            }
             ServiceCommand::Run => {}
         }
     }

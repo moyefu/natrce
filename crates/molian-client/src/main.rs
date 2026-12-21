@@ -40,7 +40,7 @@ use crate::ui::static_handler;
 const UI_COOKIE_NAME: &str = "molian_ui_sid";
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "molian-client", about = "墨连 (MoLian) P2P 虚拟组网客户端")]
+#[command(name = "molian-client", version, about = "墨连 (MoLian) P2P 虚拟组网客户端")]
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<ClientCommand>,
@@ -104,6 +104,8 @@ pub enum ClientCommand {
     Restart,
     /// 查看系统服务运行状态
     Status,
+    /// 查看客户端版本与构建平台信息
+    Version,
     /// 前台运行客户端（默认行为）
     Run,
     /// 设置独立控制台访问密码
@@ -674,6 +676,15 @@ async fn main() -> Result<()> {
                     std::fs::remove_file(&config_path)?;
                 }
                 println!("已重置并删除本地配置: {}", config_path.display());
+                return Ok(());
+            }
+            ClientCommand::Version => {
+                println!(
+                    "molian-client v{} ({}/{})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
                 return Ok(());
             }
             ClientCommand::Run => {}
