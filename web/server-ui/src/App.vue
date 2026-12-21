@@ -65,6 +65,7 @@ const logs = ref([])
 const settings = ref({
   server_mode: 'self_hosted',
   allow_relay: false,
+  default_allow_multi_subnet: false,
   allow_register: true,
   require_email_verify: false,
   default_network_cidr: '10.144.0.0/24',
@@ -287,6 +288,20 @@ async function toggleRoomRelay(room) {
     })
     room.allow_relay = next
     notify(next ? `已为房间 ${room.room_code} 开启辅助中转` : `已关闭房间 ${room.room_code} 辅助中转`)
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
+async function toggleRoomMultiSubnet(room) {
+  const next = !room.allow_multi_subnet
+  try {
+    await api(`/api/admin/rooms/${room.id}/multi-subnet`, {
+      method: 'PATCH',
+      body: JSON.stringify({ allow_multi_subnet: next }),
+    })
+    room.allow_multi_subnet = next
+    notify(next ? `已为房间 ${room.room_code} 开启多子网申报` : `已关闭房间 ${room.room_code} 多子网申报`)
   } catch (e) {
     notify(e.message)
   }
@@ -662,7 +677,7 @@ onMounted(async () => {
           </div>
           <table class="w-full text-left text-sm">
             <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">8 位房间号</th><th class="px-4 py-3">模式</th><th class="px-4 py-3">房主状态</th><th class="px-4 py-3">打洞失败辅助中转</th><th class="px-4 py-3">操作</th></tr>
+              <tr><th class="px-4 py-3">房间名称</th><th class="px-4 py-3">8 位房间号</th><th class="px-4 py-3">模式</th><th class="px-4 py-3">房主状态</th><th class="px-4 py-3">多子网申报</th><th class="px-4 py-3">辅助中转</th><th class="px-4 py-3">操作</th></tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
               <tr v-for="r in rooms" :key="r.id">
@@ -673,6 +688,15 @@ onMounted(async () => {
                   <span class="rounded-full px-2 py-0.5 font-medium" :class="r.host_online ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950' : 'bg-slate-100 text-slate-500 dark:bg-slate-800'">
                     {{ r.host_online ? '房主在线' : '房主离线' }}
                   </span>
+                </td>
+                <td class="px-4 py-3">
+                  <button
+                    @click="toggleRoomMultiSubnet(r)"
+                    class="rounded-full px-2.5 py-1 text-xs font-medium transition"
+                    :class="r.allow_multi_subnet ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-100 text-slate-500 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-400'"
+                  >
+                    {{ r.allow_multi_subnet ? '已允许' : '已关闭' }}
+                  </button>
                 </td>
                 <td class="px-4 py-3">
                   <button
@@ -759,6 +783,13 @@ onMounted(async () => {
               「打洞失败辅助中转」已移至 <strong>「活跃房间监控」</strong> 按房间独立开关（新房间默认状态由启动参数 <code class="font-mono font-semibold">--mode {{ pubInfo.server_mode }}</code> 决定：<code>public</code> 默认关 / <code>self_hosted</code> 默认开）。
             </div>
             <label class="flex items-center justify-between text-sm"><span>允许开放注册</span><input type="checkbox" v-model="settings.allow_register" class="h-4 w-4 accent-indigo-600" /></label>
+            <label class="flex items-center justify-between text-sm">
+              <div>
+                <div>新建房间默认允许多子网申报</div>
+                <div class="text-xs text-slate-500">默认关闭；管理员也可在「活跃房间监控」按房间单独开启</div>
+              </div>
+              <input type="checkbox" v-model="settings.default_allow_multi_subnet" class="h-4 w-4 accent-indigo-600" />
+            </label>
             <label class="flex items-center justify-between text-sm"><span>注册强制验证邮箱验证码</span><input type="checkbox" v-model="settings.require_email_verify" class="h-4 w-4 accent-indigo-600" /></label>
             <div class="grid gap-3 sm:grid-cols-2">
               <div>

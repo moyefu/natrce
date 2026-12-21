@@ -11,6 +11,7 @@ use std::str::FromStr;
 pub struct SystemSettings {
     pub server_mode: String,
     pub allow_relay: bool,
+    pub default_allow_multi_subnet: bool,
     pub allow_register: bool,
     pub require_email_verify: bool,
     pub default_network_cidr: String,
@@ -28,6 +29,7 @@ impl Default for SystemSettings {
         Self {
             server_mode: "self_hosted".to_string(),
             allow_relay: false,
+            default_allow_multi_subnet: false,
             allow_register: true,
             require_email_verify: false,
             default_network_cidr: "10.144.0.0/24".to_string(),
@@ -176,6 +178,7 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE networks ADD COLUMN room_pin_hash TEXT",
         "ALTER TABLE networks ADD COLUMN host_device_id TEXT",
         "ALTER TABLE networks ADD COLUMN room_mode TEXT NOT NULL DEFAULT 'port_forward'",
+        "ALTER TABLE networks ADD COLUMN allow_multi_subnet INTEGER NOT NULL DEFAULT 0",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_networks_room_code ON networks(room_code) WHERE room_code IS NOT NULL",
     ];
     for sql in alter_stmts {
@@ -259,6 +262,9 @@ pub async fn load_settings(pool: &SqlitePool, forced_mode: ServerMode) -> Result
     if let Some(v) = map.get("allow_register") {
         s.allow_register = v == "true" || v == "1";
     }
+    if let Some(v) = map.get("default_allow_multi_subnet") {
+        s.default_allow_multi_subnet = v == "true" || v == "1";
+    }
     if let Some(v) = map.get("require_email_verify") {
         s.require_email_verify = v == "true" || v == "1";
     }
@@ -313,8 +319,14 @@ pub async fn write_audit(
     .await;
 }
 
-/// 在给定 CIDR 网段内分配下一个未被占用的虚拟 IPv4 地址
-pub async fn allocate_virtual_ip(pool: &SqlitePool, network_id: &str, cidr: &str) -> Result<String> {
+/// 在给定 CIDR 网段内分配未被占用的虚拟 IPv4 地址
+/// 房主 (is_host=true) 默认分配网段第一位 .1；普通成员从 .2 开始顺序分配
+pub async fn allocate_virtual_ip(
+    pool: &SqlitePool,
+    network_id: &str,
+    cidr: &str,
+    is_host: bool,
+) -> Result<String> {
     let net = ipnetwork::Ipv4Network::from_str(cidr)
         .unwrap_or_else(|_| ipnetwork::Ipv4Network::from_str("10.144.0.0/24").unwrap());
     let used: Vec<(String,)> =
@@ -324,7 +336,14 @@ pub async fn allocate_virtual_ip(pool: &SqlitePool, network_id: &str, cidr: &str
             .await?;
     let used_set: std::collections::HashSet<String> = used.into_iter().map(|r| r.0).collect();
 
-    // 跳过 .0 和 .1 (保留为网关/广播概念)
+    if is_host {
+        let host_ip = Ipv4Addr::from(u32::from(net.network()).saturating_add(1)).to_string();
+        if !used_set.contains(&host_ip) {
+            return Ok(host_ip);
+        }
+    }
+
+    // 普通成员跳过 .0 和 .1 (房主默认使用 .1)
     let start = u32::from(net.network()).saturating_add(2);
     let end = u32::from(net.broadcast()).saturating_sub(1);
     for ip_int in start..=end {

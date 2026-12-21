@@ -80,6 +80,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/users", get(list_users))
         .route("/api/admin/rooms/{id}", delete(admin_delete_room))
         .route("/api/admin/rooms/{id}/relay", patch(admin_toggle_room_relay))
+        .route("/api/admin/rooms/{id}/multi-subnet", patch(admin_toggle_room_multi_subnet))
         .route("/api/admin/audit-logs", get(list_audit_logs))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/networks/{id}", patch(update_network))
@@ -427,6 +428,7 @@ async fn update_admin_settings(
     let allow_relay = state.forced_mode.relay_allowed(req.allow_relay);
     let pairs = [
         ("allow_relay", if allow_relay { "true" } else { "false" }.to_string()),
+        ("default_allow_multi_subnet", if req.default_allow_multi_subnet { "true" } else { "false" }.to_string()),
         ("allow_register", if req.allow_register { "true" } else { "false" }.to_string()),
         ("require_email_verify", if req.require_email_verify { "true" } else { "false" }.to_string()),
         ("default_network_cidr", req.default_network_cidr),
@@ -552,6 +554,39 @@ async fn admin_toggle_room_relay(
     Ok(Json(json!({ "ok": true, "allow_relay": req.allow_relay })))
 }
 
+#[derive(Deserialize)]
+struct ToggleMultiSubnetReq {
+    allow_multi_subnet: bool,
+}
+
+async fn admin_toggle_room_multi_subnet(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleMultiSubnetReq>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let val = if req.allow_multi_subnet { 1 } else { 0 };
+    let res = sqlx::query("UPDATE networks SET allow_multi_subnet = ? WHERE id = ?")
+        .bind(val)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(err_resp(StatusCode::NOT_FOUND, "房间不存在"));
+    }
+    write_audit(
+        &state.pool,
+        Some(&admin.sub),
+        "admin_toggle_room_multi_subnet",
+        &format!("{}:{}", id, req.allow_multi_subnet),
+        "",
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "allow_multi_subnet": req.allow_multi_subnet })))
+}
+
 #[derive(Serialize)]
 struct AuditLogDto {
     id: String,
@@ -599,6 +634,7 @@ struct NetworkDto {
     is_owner: bool,
     require_approval: bool,
     allow_relay: bool,
+    allow_multi_subnet: bool,
     created_at: String,
 }
 
@@ -608,17 +644,17 @@ async fn list_networks(
 ) -> ApiResult<Vec<NetworkDto>> {
     let claims = extract_claims(&state, &headers)?;
     let is_admin = claims.user_role() == UserRole::Admin;
-    let rows: Vec<(String, String, String, String, Option<String>, String, Option<String>, Option<String>, i64, i64, String)> =
+    let rows: Vec<(String, String, String, String, Option<String>, String, Option<String>, Option<String>, i64, i64, i64, String)> =
         if is_admin {
             sqlx::query_as(
-                "SELECT id, owner_id, name, cidr, room_code, room_mode, room_pin_hash, host_device_id, require_approval, allow_relay, created_at FROM networks ORDER BY created_at DESC",
+                "SELECT id, owner_id, name, cidr, room_code, room_mode, room_pin_hash, host_device_id, require_approval, allow_relay, allow_multi_subnet, created_at FROM networks ORDER BY created_at DESC",
             )
             .fetch_all(&state.pool)
             .await
             .unwrap_or_default()
         } else {
             sqlx::query_as(
-                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.room_code, n.room_mode, n.room_pin_hash, n.host_device_id, n.require_approval, n.allow_relay, n.created_at
+                "SELECT DISTINCT n.id, n.owner_id, n.name, n.cidr, n.room_code, n.room_mode, n.room_pin_hash, n.host_device_id, n.require_approval, n.allow_relay, n.allow_multi_subnet, n.created_at
                  FROM networks n LEFT JOIN network_members m ON m.network_id = n.id
                  WHERE n.owner_id = ? OR m.user_id = ? ORDER BY n.created_at DESC",
             )
@@ -630,7 +666,7 @@ async fn list_networks(
         };
 
     let mut out = Vec::new();
-    for (id, owner_id, name, cidr, room_code, room_mode, pin_hash, host_device_id, req_app, relay, created_at) in rows {
+    for (id, owner_id, name, cidr, room_code, room_mode, pin_hash, host_device_id, req_app, relay, multi_sub, created_at) in rows {
         let host_online = if let Some(ref hdev) = host_device_id {
             state.hub.is_online(hdev).await
         } else {
@@ -653,6 +689,7 @@ async fn list_networks(
             host_online,
             require_approval: req_app != 0,
             allow_relay: relay != 0,
+            allow_multi_subnet: multi_sub != 0,
             created_at,
         });
     }
@@ -726,6 +763,13 @@ async fn create_network(
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
+        let cur_multi: (i64,) =
+            sqlx::query_as("SELECT allow_multi_subnet FROM networks WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or((0,));
+
         return Ok(Json(json!({
             "id": id,
             "name": req.name.trim(),
@@ -733,6 +777,7 @@ async fn create_network(
             "room_code": room_code,
             "room_mode": room_mode,
             "has_pin": pin_hash.is_some(),
+            "allow_multi_subnet": cur_multi.0 != 0,
             "reused": true,
         })));
     }
@@ -741,12 +786,15 @@ async fn create_network(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let id = uuid::Uuid::new_v4().to_string();
-    // 启动参数 --mode 决定新房间默认是否开启中转：public 默认关闭(0)，self_hosted 默认开启(1)
     let allow_relay = if state.forced_mode == ServerMode::SelfHosted { 1 } else { 0 };
+    let settings = load_settings(&state.pool, state.forced_mode)
+        .await
+        .unwrap_or_default();
+    let allow_multi_subnet = if settings.default_allow_multi_subnet { 1 } else { 0 };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "INSERT INTO networks (id, owner_id, name, cidr, room_code, room_mode, room_pin_hash, host_device_id, require_approval, allow_relay, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO networks (id, owner_id, name, cidr, room_code, room_mode, room_pin_hash, host_device_id, require_approval, allow_relay, allow_multi_subnet, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&claims.sub)
@@ -758,6 +806,7 @@ async fn create_network(
     .bind(&req.host_device_id)
     .bind(require_approval)
     .bind(allow_relay)
+    .bind(allow_multi_subnet)
     .bind(&now)
     .execute(&state.pool)
     .await
@@ -770,6 +819,7 @@ async fn create_network(
         "room_code": room_code,
         "room_mode": room_mode,
         "has_pin": pin_hash.is_some(),
+        "allow_multi_subnet": allow_multi_subnet != 0,
         "reused": false,
     })))
 }
@@ -1129,7 +1179,7 @@ async fn register_device(
         })));
     }
 
-    let virtual_ip = allocate_virtual_ip(&state.pool, &req.network_id, &cidr)
+    let virtual_ip = allocate_virtual_ip(&state.pool, &req.network_id, &cidr, is_owner)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -1255,18 +1305,21 @@ async fn add_subnet_route(
     Json(req): Json<AddRouteReq>,
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT d.network_id, n.owner_id FROM devices d JOIN networks n ON n.id = d.network_id WHERE d.id = ?",
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT d.network_id, n.owner_id, n.allow_multi_subnet FROM devices d JOIN networks n ON n.id = d.network_id WHERE d.id = ?",
     )
     .bind(&device_id)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
-    let Some((network_id, owner_id)) = row else {
+    let Some((network_id, owner_id, allow_multi_subnet)) = row else {
         return Err(err_resp(StatusCode::NOT_FOUND, "设备不存在"));
     };
     if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
         return Err(err_resp(StatusCode::FORBIDDEN, "仅创建服务的房主或管理员可申报子网路由"));
+    }
+    if allow_multi_subnet == 0 && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "服务端未为该房间开启多子网申报权限"));
     }
     let approved = 1;
     let id = uuid::Uuid::new_v4().to_string();

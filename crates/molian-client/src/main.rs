@@ -118,6 +118,8 @@ pub struct NetworkItem {
     pub host_online: bool,
     #[serde(default)]
     pub is_owner: bool,
+    #[serde(default)]
+    pub allow_multi_subnet: bool,
     pub allow_relay: bool,
 }
 
@@ -144,6 +146,8 @@ pub struct RuntimeState {
     /// "port_forward" (免网卡) | "subnet" (创建真实 tun-rs 虚拟网卡)
     pub room_mode: String,
     pub room_has_pin: bool,
+    pub allow_multi_subnet: bool,
+    pub last_ui_activity: std::time::Instant,
     pub connected: bool,
     pub status_text: String,
     pub server_mode: String,
@@ -468,6 +472,8 @@ async fn main() -> Result<()> {
         role: "none".to_string(),
         room_code: String::new(),
         room_has_pin: false,
+        allow_multi_subnet: false,
+        last_ui_activity: std::time::Instant::now(),
         connected: false,
         status_text: "未接入房间".to_string(),
         server_mode: String::new(),
@@ -496,6 +502,15 @@ async fn main() -> Result<()> {
         .timeout(std::time::Duration::from_secs(12))
         .build()?;
 
+    // 启动无人值守守护任务（房主启动即开房；房客在闲置 60s 无 Web 操作后自动尝试重连）
+    {
+        let rt_watch = Arc::clone(&rt_arc);
+        let http_watch = http.clone();
+        tokio::spawn(async move {
+            run_unattended_watcher(rt_watch, http_watch).await;
+        });
+    }
+
     let state = AppState { rt: rt_arc, http };
 
     let app = Router::new()
@@ -509,6 +524,7 @@ async fn main() -> Result<()> {
         .route("/api/rooms/join", post(join_room))
         .route("/api/rooms/leave", post(leave_room))
         .route("/api/rooms/pin", patch(update_room_pin))
+        .route("/api/unattended", post(set_unattended))
         .route("/api/config", put(update_config))
         .route("/api/connect", post(connect))
         .route("/api/disconnect", post(disconnect))
@@ -555,6 +571,10 @@ async fn get_status(State(state): State<AppState>, headers: HeaderMap) -> Result
         "room_code": rt.room_code,
         "room_mode": rt.room_mode,
         "room_has_pin": rt.room_has_pin,
+        "allow_multi_subnet": rt.allow_multi_subnet,
+        "unattended_enabled": rt.persisted.unattended_enabled,
+        "unattended_role": rt.persisted.unattended_role,
+        "unattended_room_code": rt.persisted.unattended_room_code,
         "connected": rt.connected,
         "status_text": rt.status_text,
         "server_mode": rt.server_mode,
@@ -872,6 +892,7 @@ async fn create_room(
     let net_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let room_code = val.get("room_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let has_pin = val.get("has_pin").and_then(|v| v.as_bool()).unwrap_or(false);
+    let allow_multi_subnet = val.get("allow_multi_subnet").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (device_id, virtual_ip, approval_status) = register_self_device(
         &state.http,
@@ -907,9 +928,18 @@ async fn create_room(
         rt.room_code = room_code.clone();
         rt.room_mode = room_mode.to_string();
         rt.room_has_pin = has_pin;
+        rt.allow_multi_subnet = allow_multi_subnet;
+        rt.last_ui_activity = std::time::Instant::now();
         rt.config.network_id = net_id.clone();
         rt.config.device_id = device_id.clone();
         rt.virtual_ip = virtual_ip.clone();
+        if rt.persisted.unattended_enabled {
+            rt.persisted.unattended_role = "host".to_string();
+            rt.persisted.unattended_room_name = req.name.trim().to_string();
+            rt.persisted.unattended_room_code = room_code.clone();
+            rt.persisted.unattended_network_id = net_id.clone();
+            rt.persisted.unattended_room_mode = room_mode.to_string();
+        }
         rt.networks = nets;
         rt.log(format!(
             "已开启服务（房主模式 / {}）| 房间号={} | 虚拟IP={} | 密码={}",
@@ -1020,9 +1050,16 @@ async fn join_room(
         rt.room_code = room_code.clone();
         rt.room_mode = room_mode.clone();
         rt.room_has_pin = has_pin;
+        rt.last_ui_activity = std::time::Instant::now();
         rt.config.network_id = net_id.clone();
         rt.config.device_id = device_id.clone();
         rt.virtual_ip = virtual_ip.clone();
+        if rt.persisted.unattended_enabled {
+            rt.persisted.unattended_role = "member".to_string();
+            rt.persisted.unattended_room_code = room_code.clone();
+            rt.persisted.unattended_network_id = net_id.clone();
+            rt.persisted.unattended_room_mode = room_mode.clone();
+        }
         rt.log(format!(
             "已加入房间 {} (模式={}) | 虚拟IP={} ({})",
             room_code, room_mode, virtual_ip, approval_status
@@ -1059,7 +1096,9 @@ async fn leave_room(State(state): State<AppState>, headers: HeaderMap) -> Result
     rt.role = "none".to_string();
     rt.room_code.clear();
     rt.room_has_pin = false;
+    rt.allow_multi_subnet = false;
     rt.tun_error = None;
+    rt.last_ui_activity = std::time::Instant::now();
     rt.peers.clear();
     rt.status_text = "未接入房间".to_string();
     rt.log("已断开并返回大厅");
@@ -1120,9 +1159,13 @@ async fn update_config(
         if routes_changed && rt.role != "host" {
             return Err(api_err(StatusCode::FORBIDDEN, "仅创建服务的房主可申报子网路由"));
         }
+        if routes_changed && !rt.allow_multi_subnet {
+            return Err(api_err(StatusCode::FORBIDDEN, "服务端未为该房间开启多子网申报权限"));
+        }
         if routes_changed && rt.room_mode != "subnet" {
             return Err(api_err(StatusCode::BAD_REQUEST, "当前房间为端口映射模式，不支持同时申报子网"));
         }
+        rt.last_ui_activity = std::time::Instant::now();
         let url = cfg.server_url.clone();
         let stun = cfg.stun_addr.clone();
         rt.config = cfg;
@@ -1196,4 +1239,153 @@ async fn get_logs(State(state): State<AppState>, headers: HeaderMap) -> Result<i
     let _sid = require_ui_auth(&state, &headers).await?;
     let rt = state.rt.read().await;
     Ok(Json(json!({ "logs": rt.logs })))
+}
+
+#[derive(Deserialize)]
+struct UnattendedReq {
+    enabled: bool,
+}
+
+async fn set_unattended(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UnattendedReq>,
+) -> Result<impl IntoResponse, ApiErr> {
+    let _sid = require_ui_auth(&state, &headers).await?;
+    let mut rt = state.rt.write().await;
+    rt.last_ui_activity = std::time::Instant::now();
+    rt.persisted.unattended_enabled = req.enabled;
+    if req.enabled && rt.role != "none" {
+        rt.persisted.unattended_role = rt.role.clone();
+        rt.persisted.unattended_room_code = rt.room_code.clone();
+        rt.persisted.unattended_network_id = rt.config.network_id.clone();
+        rt.persisted.unattended_room_mode = rt.room_mode.clone();
+        if rt.persisted.unattended_room_name.is_empty() {
+            rt.persisted.unattended_room_name = "我的墨连服务".to_string();
+        }
+    }
+    let msg = if req.enabled {
+        format!(
+            "已开启无人值守模式 (角色={} / 房间={})",
+            rt.persisted.unattended_role, rt.persisted.unattended_room_code
+        )
+    } else {
+        "已关闭无人值守模式".to_string()
+    };
+    rt.log(msg);
+    rt.sync_and_save();
+    Ok(Json(json!({
+        "ok": true,
+        "unattended_enabled": rt.persisted.unattended_enabled,
+        "unattended_role": rt.persisted.unattended_role,
+    })))
+}
+
+/// 无人值守守护循环：
+/// - 房主：客户端启动后立即自动开房并连接；
+/// - 房客：在未连接且距离上次 Web 面板操作满 60 秒后，每 5 秒尝试重连目标房间；
+///   若用户正在操作 Web 面板（60 秒内）或已连上其他房间，自动暂停/停止。
+async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest::Client) {
+    // 1. 启动即时检查房主无人值守
+    let boot = {
+        let rt = rt_arc.read().await;
+        if rt.persisted.unattended_enabled
+            && rt.persisted.unattended_role == "host"
+            && !rt.config.token.is_empty()
+            && !rt.config.network_id.is_empty()
+            && !rt.config.device_id.is_empty()
+        {
+            Some((
+                rt.persisted.unattended_room_code.clone(),
+                rt.persisted.unattended_room_mode.clone(),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some((code, mode)) = boot {
+        {
+            let mut rt = rt_arc.write().await;
+            rt.role = "host".to_string();
+            rt.room_code = code.clone();
+            rt.room_mode = if mode.is_empty() { "port_forward".to_string() } else { mode };
+            rt.log(format!("无人值守：启动自动恢复房主服务 (房间号 {})", code));
+        }
+        let _ = start_connection_inner(&rt_arc).await;
+        return;
+    }
+
+    // 2. 房客后台循环：闲置 >= 60s 无 Web 操作时自动尝试连接上次房间
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+    loop {
+        ticker.tick().await;
+        let maybe_target = {
+            let rt = rt_arc.read().await;
+            if !rt.persisted.unattended_enabled
+                || rt.persisted.unattended_role != "member"
+                || rt.connected
+                || rt.config.token.is_empty()
+                || rt.persisted.unattended_room_code.is_empty()
+            {
+                None
+            } else if rt.last_ui_activity.elapsed().as_secs() < 60 {
+                None
+            } else {
+                Some((
+                    rt.config.server_url.clone(),
+                    rt.config.token.clone(),
+                    rt.config.device_name.clone(),
+                    rt.public_key.clone(),
+                    rt.persisted.unattended_room_code.clone(),
+                ))
+            }
+        };
+
+        let Some((server_url, token, device_name, public_key, room_code)) = maybe_target else {
+            continue;
+        };
+
+        let join_url = format!("{}/api/rooms/join", server_url.trim_end_matches('/'));
+        let Ok(resp) = http
+            .post(&join_url)
+            .bearer_auth(&token)
+            .json(&json!({ "room_code": room_code }))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let net_id = val.get("network_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mode = val.get("room_mode").and_then(|v| v.as_str()).unwrap_or("port_forward").to_string();
+        if net_id.is_empty() {
+            continue;
+        }
+        if let Ok((device_id, virtual_ip, status)) =
+            register_self_device(&http, &server_url, &token, &net_id, &device_name, &public_key).await
+        {
+            let mut rt = rt_arc.write().await;
+            // 二次确认期间用户没有手动切房或关闭无人值守
+            if rt.connected || !rt.persisted.unattended_enabled {
+                continue;
+            }
+            rt.role = "member".to_string();
+            rt.room_code = room_code.clone();
+            rt.room_mode = mode;
+            rt.config.network_id = net_id;
+            rt.config.device_id = device_id;
+            rt.virtual_ip = virtual_ip;
+            rt.log(format!("无人值守：已自动重连房间 {} ({})", room_code, status));
+            rt.sync_and_save();
+            drop(rt);
+            if status == "approved" {
+                let _ = start_connection_inner(&rt_arc).await;
+            }
+        }
+    }
 }

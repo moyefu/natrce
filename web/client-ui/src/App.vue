@@ -52,6 +52,10 @@ const status = ref({
   room_code: '',
   room_mode: 'port_forward',
   room_has_pin: false,
+  allow_multi_subnet: false,
+  unattended_enabled: false,
+  unattended_role: '',
+  unattended_room_code: '',
   user: null,
   connected: false,
   status_text: '未接入房间',
@@ -253,6 +257,27 @@ async function copyRoomCode() {
     notify(`已复制房间号：${status.value.room_code}`)
   } catch {
     notify(`房间号：${status.value.room_code}`)
+  }
+}
+
+async function toggleUnattended() {
+  const next = !status.value.unattended_enabled
+  try {
+    await api('/api/unattended', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: next }),
+    })
+    status.value.unattended_enabled = next
+    notify(
+      next
+        ? (status.value.role === 'host'
+            ? '已开启无人值守：下次启动将自动开房'
+            : '已开启无人值守：后台重连（Web 操作时暂停，60秒无操作恢复）')
+        : '已关闭无人值守模式',
+    )
+    await refresh()
+  } catch (e) {
+    notify(e.message)
   }
 }
 
@@ -470,7 +495,15 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            @click="toggleUnattended"
+            class="rounded-xl border px-3 py-2 text-xs font-medium transition"
+            :class="status.unattended_enabled ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'"
+            :title="status.role === 'host' ? '启动后自动开房' : '60秒无Web操作自动尝试重连'"
+          >
+            {{ status.unattended_enabled ? '无人值守：开' : '无人值守：关' }}
+          </button>
           <button @click="refresh" class="rounded-xl border border-slate-200 p-2.5 text-slate-500 hover:bg-slate-50 dark:border-slate-700"><RefreshCw class="h-4 w-4" /></button>
           <button @click="doLeaveRoom" class="flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-700">
             <ArrowLeft class="h-4 w-4" /> {{ status.role === 'host' ? '关闭服务并返回大厅' : '断开并返回大厅' }}
@@ -491,12 +524,12 @@ onUnmounted(() => {
       <div class="mb-5 flex flex-wrap gap-2">
         <button @click="tab = 'overview'" :class="tab === 'overview' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300'" class="flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-800"><Globe class="h-4 w-4" /> 节点与状态</button>
         <button
-          v-if="status.room_mode === 'port_forward' || status.role === 'host'"
+          v-if="status.room_mode === 'port_forward' || (status.role === 'host' && status.allow_multi_subnet)"
           @click="tab = 'mode'"
           :class="tab === 'mode' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300'"
           class="flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-800"
         >
-          <Network class="h-4 w-4" /> {{ status.room_mode === 'subnet' ? '子网路由申报' : '本地端口映射' }}
+          <Network class="h-4 w-4" /> {{ status.room_mode === 'subnet' ? '多子网路由申报' : '本地端口映射' }}
         </button>
         <button v-if="status.role === 'host'" @click="tab = 'settings'" :class="tab === 'settings' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300'" class="flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-800"><SlidersHorizontal class="h-4 w-4" /> 高级设置</button>
         <button @click="tab = 'logs'" :class="tab === 'logs' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300'" class="flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-800"><Terminal class="h-4 w-4" /> 运行日志</button>

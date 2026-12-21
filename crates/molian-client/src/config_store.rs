@@ -35,6 +35,20 @@ pub struct PersistedClientConfig {
     pub room_code: String,
     #[serde(default)]
     pub room_mode: String,
+    #[serde(default)]
+    pub unattended_enabled: bool,
+    #[serde(default)]
+    pub unattended_role: String,
+    #[serde(default)]
+    pub unattended_room_name: String,
+    #[serde(default)]
+    pub unattended_room_code: String,
+    #[serde(default)]
+    pub unattended_network_id: String,
+    #[serde(default)]
+    pub unattended_room_mode: String,
+    #[serde(default)]
+    pub unattended_cidr: String,
     pub subnet_routes: Vec<String>,
     pub port_forwards: Vec<PortForwardRule>,
 }
@@ -60,6 +74,13 @@ impl Default for PersistedClientConfig {
             role: "none".to_string(),
             room_code: String::new(),
             room_mode: "port_forward".to_string(),
+            unattended_enabled: false,
+            unattended_role: String::new(),
+            unattended_room_name: String::new(),
+            unattended_room_code: String::new(),
+            unattended_network_id: String::new(),
+            unattended_room_mode: String::new(),
+            unattended_cidr: String::new(),
             subnet_routes: Vec::new(),
             port_forwards: Vec::new(),
         }
