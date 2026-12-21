@@ -226,13 +226,18 @@ fn extract_ui_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-async fn require_ui_auth(state: &AppState, headers: &HeaderMap) -> Result<String, ApiErr> {
-    let sid = extract_ui_cookie(headers)
-        .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "请先登录解锁客户端控制台"))?;
-    if !state.rt.read().await.ui_sessions.contains(&sid) {
-        return Err(api_err(StatusCode::UNAUTHORIZED, "会话已失效，请重新登录"));
+async fn require_ui_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiErr> {
+    let rt = state.rt.read().await;
+    // 未设置控制台密码时，直接放行访问（前端展示黄色风险警告）
+    if rt.persisted.console_password.is_empty() {
+        return Ok(());
     }
-    Ok(sid)
+    let sid = extract_ui_cookie(headers)
+        .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "请输入控制台访问密码解锁"))?;
+    if !rt.ui_sessions.contains(&sid) {
+        return Err(api_err(StatusCode::UNAUTHORIZED, "控制台会话已失效，请重新输入控制台密码"));
+    }
+    Ok(())
 }
 
 fn make_cookie_header(sid: &str, max_age_secs: i64) -> HeaderValue {
@@ -441,6 +446,10 @@ async fn main() -> Result<()> {
     if args.server != "https://natrce.moyefu.cn" {
         persisted.server_url = args.server.clone();
     }
+    if let Some(ref cli_pw) = args.ui_password {
+        persisted.console_password = cli_pw.trim().to_string();
+        let _ = save_config(&config_path, &persisted);
+    }
 
     let kp = persisted.keypair();
     let public_key = kp.public_b64();
@@ -516,6 +525,8 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/ui/state", get(public_ui_state))
+        .route("/api/ui/unlock", post(unlock_console))
+        .route("/api/ui/password", put(set_console_password))
         .route("/api/auth/login", post(proxy_login))
         .route("/api/auth/logout", post(logout))
         .route("/api/status", get(get_status))
@@ -531,10 +542,16 @@ async fn main() -> Result<()> {
         .route("/api/logs", get(get_logs))
         .fallback(static_handler)
         .layer(CorsLayer::permissive())
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr: SocketAddr = args.ui_listen.parse()?;
     info!("墨连 (MoLian) Client Web UI listening on http://{}", addr);
+    let cpw = state.rt.read().await.persisted.console_password.clone();
+    if cpw.is_empty() {
+        tracing::warn!("未设置控制台密码！任何能访问 http://{} 的人均可直接打开控制台，建议登录后尽快设置", addr);
+    } else {
+        info!("控制台访问密码: {}", cpw);
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -546,26 +563,99 @@ async fn health() -> impl IntoResponse {
 
 async fn public_ui_state(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let rt = state.rt.read().await;
-    let authed = extract_ui_cookie(&headers)
-        .map(|sid| rt.ui_sessions.contains(&sid))
-        .unwrap_or(false);
+    let has_console_password = !rt.persisted.console_password.is_empty();
+    let authed = if !has_console_password {
+        true
+    } else {
+        extract_ui_cookie(&headers)
+            .map(|sid| rt.ui_sessions.contains(&sid))
+            .unwrap_or(false)
+    };
+    let account_logged_in = rt.persisted.user.is_some() && !rt.config.token.is_empty();
     Json(json!({
         "authenticated": authed,
-        "has_saved_account": rt.persisted.user.is_some() && !rt.config.token.is_empty(),
+        "has_console_password": has_console_password,
+        "has_saved_account": account_logged_in,
+        "account_logged_in": account_logged_in,
         "server_url": rt.config.server_url,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
     }))
 }
 
+#[derive(Deserialize)]
+struct UnlockReq {
+    password: String,
+}
+
+async fn unlock_console(
+    State(state): State<AppState>,
+    Json(req): Json<UnlockReq>,
+) -> Result<Response, ApiErr> {
+    let sid = uuid_like_token();
+    {
+        let mut rt = state.rt.write().await;
+        if !rt.persisted.console_password.is_empty()
+            && req.password != rt.persisted.console_password
+        {
+            return Err(api_err(StatusCode::UNAUTHORIZED, "控制台密码错误"));
+        }
+        rt.ui_sessions.insert(sid.clone());
+    }
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, make_cookie_header(&sid, 86400 * 7));
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct SetConsolePasswordReq {
+    console_password: String,
+}
+
+async fn set_console_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetConsolePasswordReq>,
+) -> Result<Response, ApiErr> {
+    require_ui_auth(&state, &headers).await?;
+    let next_pw = req.console_password.trim().to_string();
+    let sid = uuid_like_token();
+    {
+        let mut rt = state.rt.write().await;
+        rt.persisted.console_password = next_pw.clone();
+        if next_pw.is_empty() {
+            rt.ui_sessions.clear();
+            rt.log("警告：已清除控制台密码，当前可免密访问面板");
+        } else {
+            rt.ui_sessions.insert(sid.clone());
+            rt.log("已更新独立控制台访问密码");
+            info!("控制台访问密码已更新为: {}", next_pw);
+        }
+        rt.sync_and_save();
+    }
+    let mut resp = Json(json!({
+        "ok": true,
+        "has_console_password": !next_pw.is_empty(),
+    }))
+    .into_response();
+    if !next_pw.is_empty() {
+        resp.headers_mut()
+            .insert(header::SET_COOKIE, make_cookie_header(&sid, 86400 * 7));
+    }
+    Ok(resp)
+}
+
 async fn get_status(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
     let _sid = require_ui_auth(&state, &headers).await?;
     let rt = state.rt.read().await;
     let tun_active = rt.nic.as_ref().map(|n| n.is_active()).unwrap_or(false);
+    let logged_in = rt.persisted.user.is_some() && !rt.config.token.is_empty();
     Ok(Json(json!({
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "logged_in": true,
+        "logged_in": logged_in,
+        "has_console_password": !rt.persisted.console_password.is_empty(),
         "user": rt.persisted.user,
         "role": rt.role,
         "room_code": rt.room_code,

@@ -710,8 +710,15 @@ fn validate_pin(pin: &Option<String>) -> Result<Option<String>, (StatusCode, Jso
     let Some(raw) = pin.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if raw.len() != 4 || !raw.chars().all(|c| c.is_ascii_digit()) {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "房间密码必须是 4 位纯数字（或留空不设密码）"));
+    if raw.len() > 32
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_graphic())
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "房间密码长度需为 1–32 位，仅支持字母、数字及常见特殊符号（不含空格）",
+        ));
     }
     let hashed = hash_password(raw)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

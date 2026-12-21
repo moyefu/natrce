@@ -22,7 +22,9 @@ import {
 } from 'lucide-vue-next'
 
 const authed = ref(false)
-const uiMeta = ref({ has_saved_account: false, server_url: 'https://natrce.moyefu.cn', os: '', arch: '' })
+const hasConsolePassword = ref(false)
+const consolePwInput = ref('')
+const uiMeta = ref({ has_saved_account: false, account_logged_in: false, has_console_password: false, server_url: 'https://natrce.moyefu.cn', os: '', arch: '' })
 const tab = ref('overview')
 const toast = ref('')
 const loading = ref(false)
@@ -49,6 +51,8 @@ const status = ref({
   os: '',
   arch: '',
   role: 'none',
+  logged_in: false,
+  has_console_password: false,
   room_code: '',
   room_mode: 'port_forward',
   room_has_pin: false,
@@ -132,10 +136,44 @@ async function bootstrap() {
     const meta = await fetch('/api/ui/state', { credentials: 'same-origin' }).then((r) => r.json())
     uiMeta.value = meta
     loginForm.value.server_url = meta.server_url || 'https://natrce.moyefu.cn'
+    hasConsolePassword.value = !!meta.has_console_password
     authed.value = !!meta.authenticated
     if (authed.value) await refresh()
   } catch {
     // ignore
+  }
+}
+
+async function doUnlockConsole() {
+  if (!consolePwInput.value) return notify('请输入控制台密码')
+  loading.value = true
+  try {
+    await api('/api/ui/unlock', { method: 'POST', body: JSON.stringify({ password: consolePwInput.value }) })
+    consolePwInput.value = ''
+    authed.value = true
+    notify('控制台已解锁')
+    await refresh()
+  } catch (e) {
+    notify(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function configureConsolePassword() {
+  const pw = window.prompt('设置独立控制台密码（留空表示清除密码并允许免密访问）', '')
+  if (pw === null) return
+  try {
+    const res = await api('/api/ui/password', {
+      method: 'PUT',
+      body: JSON.stringify({ console_password: pw.trim() }),
+    })
+    hasConsolePassword.value = !!res.has_console_password
+    status.value.has_console_password = !!res.has_console_password
+    notify(res.has_console_password ? '控制台密码已设置' : '已清除控制台密码（当前可免密访问）')
+    await refresh()
+  } catch (e) {
+    notify(e.message)
   }
 }
 
@@ -144,6 +182,7 @@ async function refresh() {
   try {
     const [st, l] = await Promise.all([api('/api/status'), api('/api/logs')])
     status.value = st
+    hasConsolePassword.value = !!st.has_console_password
     logs.value = l.logs || []
   } catch {
     // handled
@@ -181,8 +220,8 @@ async function doLogout() {
 
 async function doCreateRoom() {
   if (!createForm.value.name.trim()) return notify('请输入房间/服务名称')
-  if (createForm.value.room_pin && !/^\d{4}$/.test(createForm.value.room_pin.trim())) {
-    return notify('房间密码必须是 4 位纯数字（或留空）')
+  if (createForm.value.room_pin && (createForm.value.room_pin.trim().length > 32 || /\s/.test(createForm.value.room_pin.trim()))) {
+    return notify('房间密码需为 1–32 位字母/数字/特殊符号（不含空格）')
   }
   loading.value = true
   try {
@@ -237,10 +276,10 @@ async function doLeaveRoom() {
 }
 
 async function changePin() {
-  const val = window.prompt('请输入新的 4 位纯数字密码（留空表示取消密码）', '')
+  const val = window.prompt('请输入新的房间密码（1–32 位字母/数字/特殊符号，留空取消密码）', '')
   if (val === null) return
-  if (val.trim() !== '' && !/^\d{4}$/.test(val.trim())) {
-    return notify('密码必须是 4 位纯数字')
+  if (val.trim() !== '' && (val.trim().length > 32 || /\s/.test(val.trim()))) {
+    return notify('房间密码需为 1–32 位字母/数字/特殊符号（不含空格）')
   }
   try {
     const res = await api('/api/rooms/pin', { method: 'PATCH', body: JSON.stringify({ room_pin: val.trim() }) })
@@ -345,8 +384,38 @@ onUnmounted(() => {
       {{ toast }}
     </div>
 
-    <!-- VIEW 1: Login / Unlock -->
-    <div v-if="!authed" class="flex min-h-screen items-center justify-center p-4">
+    <!-- VIEW 0: Console Password Lock (only when console password is set & locked) -->
+    <div v-if="hasConsolePassword && !authed" class="flex min-h-screen items-center justify-center p-4">
+      <div class="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <div class="mb-6 flex items-center gap-3">
+          <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
+          <div>
+            <h1 class="text-xl font-bold">控制台已锁定</h1>
+            <p class="text-xs text-slate-500">请输入独立的控制台访问密码（启动终端也会显示）</p>
+          </div>
+        </div>
+        <form @submit.prevent="doUnlockConsole" class="space-y-4">
+          <input v-model="consolePwInput" type="password" placeholder="控制台访问密码" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
+          <button :disabled="loading" class="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60">
+            {{ loading ? '验证中...' : '解锁控制台' }}
+          </button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Risk Warning Banner when NO console password is set -->
+    <div v-if="authed && !hasConsolePassword" class="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/70 dark:text-amber-200">
+      <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2">
+        <span class="flex items-center gap-1.5 font-medium">
+          <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+          警告：当前未设置独立控制台密码，任何能访问该端口的人均可直接打开控制台！
+        </span>
+        <button @click="configureConsolePassword" class="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700">立即设置控制台密码</button>
+      </div>
+    </div>
+
+    <!-- VIEW 1: Account Login -->
+    <div v-if="authed && !status.logged_in" class="flex min-h-screen items-center justify-center p-4">
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center gap-3">
           <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
@@ -386,7 +455,7 @@ onUnmounted(() => {
     </div>
 
     <!-- VIEW 2: Lobby -->
-    <div v-else-if="status.role === 'none'" class="mx-auto max-w-4xl px-4 py-8">
+    <div v-else-if="authed && status.role === 'none'" class="mx-auto max-w-4xl px-4 py-8">
       <header class="mb-6 flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="flex items-center gap-3">
           <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 font-bold text-white">墨</div>
@@ -422,7 +491,7 @@ onUnmounted(() => {
             </div>
             <div class="grid grid-cols-2 gap-2.5">
               <input v-model="createForm.cidr" placeholder="子网 10.144.0.0/24" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-xs dark:border-slate-700" />
-              <input v-model="createForm.room_pin" maxlength="4" placeholder="可选 4 位数字密码" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-xs dark:border-slate-700" />
+              <input v-model="createForm.room_pin" maxlength="32" placeholder="可选密码 (1-32位)" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-xs dark:border-slate-700" />
             </div>
             <button :disabled="loading" class="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700">开启房主服务</button>
           </form>
@@ -438,7 +507,7 @@ onUnmounted(() => {
           </div>
           <form @submit.prevent="doJoinByCode" class="space-y-3">
             <input v-model="joinForm.room_code" maxlength="8" placeholder="8 位纯数字房间号" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 text-center font-mono text-lg tracking-[0.2em] outline-none focus:border-emerald-500 dark:border-slate-700" required />
-            <input v-model="joinForm.room_pin" maxlength="4" placeholder="4 位数字密码（无密码留空）" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2 text-center font-mono text-sm dark:border-slate-700" />
+            <input v-model="joinForm.room_pin" maxlength="32" placeholder="房间密码（1-32位，无密码留空）" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2 text-center font-mono text-sm dark:border-slate-700" />
             <button :disabled="loading" class="w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700">加入组网</button>
           </form>
         </div>
@@ -464,7 +533,7 @@ onUnmounted(() => {
     </div>
 
     <!-- VIEW 3: Connected Console (Host & Member share port_forward; Host exclusively owns subnet) -->
-    <div v-else class="mx-auto max-w-5xl px-4 py-6">
+    <div v-else-if="authed" class="mx-auto max-w-5xl px-4 py-6">
       <header class="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="flex items-center gap-3">
           <div class="flex h-11 w-11 items-center justify-center rounded-xl text-lg font-bold text-white" :class="status.role === 'host' ? 'bg-indigo-600' : 'bg-emerald-600'">墨</div>
@@ -481,7 +550,10 @@ onUnmounted(() => {
                 房间号 {{ status.room_code }} <Copy class="h-3 w-3" />
               </button>
               <button v-if="status.role === 'host'" @click="changePin" class="flex items-center gap-1 rounded-full border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700">
-                <KeyRound class="h-3 w-3" /> {{ status.room_has_pin ? '修改密码' : '设 4 位密码' }}
+                <KeyRound class="h-3 w-3" /> {{ status.room_has_pin ? '修改密码' : '设房间密码' }}
+              </button>
+              <button @click="configureConsolePassword" class="flex items-center gap-1 rounded-full border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700">
+                <Shield class="h-3 w-3" /> {{ hasConsolePassword ? '改控制台密码' : '设控制台密码' }}
               </button>
             </div>
             <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">

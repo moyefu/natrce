@@ -35,6 +35,9 @@ pub struct PersistedClientConfig {
     pub room_code: String,
     #[serde(default)]
     pub room_mode: String,
+    /// 独立控制台访问密码（与墨连账号密码分开；存储在机器绑定 MLENC1 密文中）
+    #[serde(default)]
+    pub console_password: String,
     #[serde(default)]
     pub unattended_enabled: bool,
     #[serde(default)]
@@ -74,6 +77,7 @@ impl Default for PersistedClientConfig {
             role: "none".to_string(),
             room_code: String::new(),
             room_mode: "port_forward".to_string(),
+            console_password: String::new(),
             unattended_enabled: false,
             unattended_role: String::new(),
             unattended_room_name: String::new(),
