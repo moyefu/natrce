@@ -784,6 +784,7 @@ async fn main() -> Result<()> {
         .with_state(state.clone());
 
     let addr: SocketAddr = args.ui_listen.parse()?;
+    let _ = CLIENT_UI_PORT.set(addr.port());
     info!("墨连 (MoLian) Client Web UI listening on http://{}", addr);
 
     // 命令行自动登录与自动开房（在启动 Web 面板前完成并打印状态与房间号）
@@ -1103,6 +1104,8 @@ async fn fetch_server_networks(
         .map_err(|e| format!("解析房间列表失败: {}", e))
 }
 
+static CLIENT_UI_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
 async fn register_self_device(
     http: &reqwest::Client,
     server_base: &str,
@@ -1112,12 +1115,15 @@ async fn register_self_device(
     public_key: &str,
 ) -> Result<(String, String, String), String> {
     let url = format!("{}/api/devices", server_base.trim_end_matches('/'));
+    let ui_port = CLIENT_UI_PORT.get().copied().unwrap_or(28680);
     let body = json!({
         "network_id": network_id,
         "name": device_name,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "public_key": public_key,
+        "machine_id": crate::config_store::current_machine_id(),
+        "ui_port": ui_port,
     });
     let resp = http
         .post(&url)

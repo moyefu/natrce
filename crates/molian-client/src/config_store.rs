@@ -155,6 +155,12 @@ fn current_machine_key() -> [u8; 32] {
     derive_machine_key(&machine_fingerprint())
 }
 
+/// 生成稳定、不可逆的 16 位十六进制机器码，供服务端聚合同一台机器的多条连接与封禁管控
+pub fn current_machine_id() -> String {
+    let key = current_machine_key();
+    key[..8].iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 pub fn default_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

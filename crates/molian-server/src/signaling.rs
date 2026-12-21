@@ -40,6 +40,16 @@ impl SignalingHub {
         }
     }
 
+    /// 向指定单个在线设备下发断开通知
+    pub async fn kick_device(&self, device_id: &str, reason: &str, message: &str) {
+        let msg = serde_json::to_string(&ServerSignal::RoomClosed {
+            reason: reason.to_string(),
+            message: message.to_string(),
+        })
+        .unwrap_or_default();
+        let _ = self.send_to(device_id, &msg).await;
+    }
+
     /// 向房间内所有在线房客（排除房主设备）下发 RoomClosed 通知
     pub async fn kick_network_guests(
         &self,
@@ -243,9 +253,9 @@ pub async fn handle_signaling_socket(
                     }
                 };
 
-                let row: Option<(String, i64, String, String, String, String, String, i64, Option<String>)> =
+                let row: Option<(String, i64, String, String, String, String, String, i64, Option<String>, String)> =
                     sqlx::query_as(
-                        "SELECT d.id, d.short_id, d.name, d.virtual_ip, d.approval_status, n.cidr, d.user_id, n.room_version, n.host_device_id
+                        "SELECT d.id, d.short_id, d.name, d.virtual_ip, d.approval_status, n.cidr, d.user_id, n.room_version, n.host_device_id, d.machine_id
                          FROM devices d JOIN networks n ON n.id = d.network_id
                          WHERE d.id = ? AND d.network_id = ?",
                     )
@@ -255,7 +265,7 @@ pub async fn handle_signaling_socket(
                     .await
                     .unwrap_or(None);
 
-                let Some((dev_id, short_id_i64, dev_name, vip, status, net_cidr, owner_id, db_room_version_i64, host_device_id)) = row
+                let Some((dev_id, short_id_i64, dev_name, vip, status, net_cidr, owner_id, db_room_version_i64, host_device_id, machine_id)) = row
                 else {
                     let _ = tx.send(
                         serde_json::to_string(&ServerSignal::Error {
@@ -313,13 +323,90 @@ pub async fn handle_signaling_socket(
                         .await;
                 }
 
+                // 封禁校验：机器码黑名单 & 公网 IP 黑名单
+                let first_pub_ip = public_addrs
+                    .first()
+                    .map(|s| s.split(':').next().unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                if !machine_id.is_empty() {
+                    let mb: Option<(String,)> =
+                        sqlx::query_as("SELECT machine_id FROM banned_machines WHERE machine_id = ? LIMIT 1")
+                            .bind(&machine_id)
+                            .fetch_optional(&pool)
+                            .await
+                            .unwrap_or(None);
+                    if mb.is_some() {
+                        close_reason = "machine_banned";
+                        let _ = tx.send(
+                            serde_json::to_string(&ServerSignal::RoomClosed {
+                                reason: "machine_banned".to_string(),
+                                message: "该机器码已被管理员封禁".to_string(),
+                            })
+                            .unwrap_or_default(),
+                        );
+                        break;
+                    }
+                }
+                if !first_pub_ip.is_empty() {
+                    let ib: Option<(String,)> =
+                        sqlx::query_as("SELECT ip FROM banned_ips WHERE ip = ? LIMIT 1")
+                            .bind(&first_pub_ip)
+                            .fetch_optional(&pool)
+                            .await
+                            .unwrap_or(None);
+                    if ib.is_some() {
+                        close_reason = "ip_banned";
+                        let _ = tx.send(
+                            serde_json::to_string(&ServerSignal::RoomClosed {
+                                reason: "ip_banned".to_string(),
+                                message: format!("当前 IP {} 已被管理员封禁", first_pub_ip),
+                            })
+                            .unwrap_or_default(),
+                        );
+                        break;
+                    }
+                }
+                // 防多开策略：若该机器开启了 block_multi_connect，则踢掉同机器码的其他在线连接
+                if !machine_id.is_empty() {
+                    let pol: Option<(i64,)> = sqlx::query_as(
+                        "SELECT block_multi_connect FROM machine_policies WHERE machine_id = ? LIMIT 1",
+                    )
+                    .bind(&machine_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap_or(None);
+                    if pol.map(|p| p.0 != 0).unwrap_or(false) {
+                        let others: Vec<(String,)> = sqlx::query_as(
+                            "SELECT id FROM devices WHERE machine_id = ? AND id != ?",
+                        )
+                        .bind(&machine_id)
+                        .bind(&dev_id)
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap_or_default();
+                        for (oid,) in others {
+                            if hub.is_online(&oid).await {
+                                hub.kick_device(
+                                    &oid,
+                                    "multi_connect_blocked",
+                                    "管理员已禁止该机器多开，旧连接已下线",
+                                )
+                                .await;
+                                hub.unregister(&oid).await;
+                            }
+                        }
+                    }
+                }
+
                 let now = Utc::now().to_rfc3339();
                 let _ = sqlx::query(
-                    "UPDATE devices SET public_key = ?, last_nat_type = ?, last_seen_at = ? WHERE id = ?",
+                    "UPDATE devices SET public_key = ?, last_nat_type = ?, last_seen_at = ?, last_public_ip = CASE WHEN ? != '' THEN ? ELSE last_public_ip END WHERE id = ?",
                 )
                 .bind(&public_key)
                 .bind(nat_type.as_str())
                 .bind(&now)
+                .bind(&first_pub_ip)
+                .bind(&first_pub_ip)
                 .bind(&dev_id)
                 .execute(&pool)
                 .await;

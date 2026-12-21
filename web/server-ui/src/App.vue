@@ -253,6 +253,118 @@ async function approve(deviceId, status) {
   }
 }
 
+const deviceSearch = ref('')
+const deviceFilter = ref('all')
+const expandedMachines = ref({})
+
+const groupedDevices = computed(() => {
+  const map = new Map()
+  for (const d of devices.value || []) {
+    const key = d.machine_id && d.machine_id.trim() ? d.machine_id.trim() : `legacy:${d.name}|${d.os}|${d.arch}`
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        machine_id: d.machine_id || '',
+        name: d.name,
+        os: d.os,
+        arch: d.arch,
+        online: false,
+        machine_banned: !!d.machine_banned,
+        ip_banned: !!d.ip_banned,
+        block_multi_connect: !!d.block_multi_connect,
+        last_public_ip: d.last_public_ip || '',
+        ui_ports: new Set(),
+        virtual_ips: [],
+        last_nat_type: d.last_nat_type || 'unknown',
+        items: [],
+      })
+    }
+    const g = map.get(key)
+    g.items.push(d)
+    if (d.online) g.online = true
+    if (d.machine_banned) g.machine_banned = true
+    if (d.ip_banned) g.ip_banned = true
+    if (d.block_multi_connect) g.block_multi_connect = true
+    if (d.last_public_ip && !g.last_public_ip) g.last_public_ip = d.last_public_ip
+    if (d.ui_port > 0) g.ui_ports.add(d.ui_port)
+    if (d.virtual_ip && !g.virtual_ips.includes(d.virtual_ip)) g.virtual_ips.push(d.virtual_ip)
+    if (d.online) g.last_nat_type = d.last_nat_type
+  }
+  const q = deviceSearch.value.trim().toLowerCase()
+  const f = deviceFilter.value
+  return Array.from(map.values())
+    .map(g => ({ ...g, ui_ports_list: Array.from(g.ui_ports).sort((a, b) => a - b) }))
+    .filter(g => {
+      if (f === 'online' && !g.online) return false
+      if (f === 'machine_banned' && !g.machine_banned) return false
+      if (f === 'ip_banned' && !g.ip_banned) return false
+      if (f === 'multi_blocked' && !g.block_multi_connect) return false
+      if (f === 'pending' && !g.items.some(i => i.approval_status === 'pending')) return false
+      if (!q) return true
+      const hay = [
+        g.machine_id,
+        g.name,
+        g.os,
+        g.arch,
+        g.last_public_ip,
+        ...g.virtual_ips,
+        ...g.ui_ports_list.map(String),
+        g.machine_banned ? '封禁 机器封禁 banned' : '',
+        g.ip_banned ? 'ip封禁 banned' : '',
+      ].join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+})
+
+function toggleExpandMachine(key) {
+  expandedMachines.value[key] = !expandedMachines.value[key]
+}
+
+async function toggleBanMachine(g) {
+  if (!g.machine_id) return notify('该旧记录尚无机器码，请客户端升级后重连')
+  const next = !g.machine_banned
+  try {
+    await api('/api/admin/bans/machine', {
+      method: 'POST',
+      body: JSON.stringify({ machine_id: g.machine_id, banned: next, reason: next ? '管理员后台封禁' : '' }),
+    })
+    notify(next ? `已封禁机器码 ${g.machine_id}` : `已解封机器码 ${g.machine_id}`)
+    await loadAll()
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
+async function toggleBanIp(g) {
+  if (!g.last_public_ip) return notify('暂无该机器公网来源 IP')
+  const next = !g.ip_banned
+  try {
+    await api('/api/admin/bans/ip', {
+      method: 'POST',
+      body: JSON.stringify({ ip: g.last_public_ip, banned: next, reason: next ? '管理员后台封禁' : '' }),
+    })
+    notify(next ? `已封禁 IP ${g.last_public_ip}` : `已解封 IP ${g.last_public_ip}`)
+    await loadAll()
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
+async function toggleMultiConnect(g) {
+  if (!g.machine_id) return notify('该旧记录尚无机器码，请客户端升级后重连')
+  const next = !g.block_multi_connect
+  try {
+    await api(`/api/admin/machines/${encodeURIComponent(g.machine_id)}/policy`, {
+      method: 'PATCH',
+      body: JSON.stringify({ block_multi_connect: next }),
+    })
+    notify(next ? `已禁止机器 ${g.machine_id} 多开` : `已允许机器 ${g.machine_id} 多开`)
+    await loadAll()
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
 async function bindIp(dev) {
   const ip = window.prompt('请输入要绑定的固定虚拟 IP', dev.virtual_ip)
   if (!ip) return
@@ -718,44 +830,115 @@ onMounted(async () => {
           </table>
         </div>
 
-        <!-- Devices -->
-        <div v-if="tab === 'devices'" class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <table class="w-full text-left text-sm">
-            <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-              <tr><th class="px-4 py-3">设备名称</th><th class="px-4 py-3">平台</th><th class="px-4 py-3">虚拟 IP</th><th class="px-4 py-3">NAT 类型</th><th class="px-4 py-3">状态</th><th class="px-4 py-3">操作</th></tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-              <tr v-for="d in devices" :key="d.id">
-                <td class="px-4 py-3 font-medium">
-                  <span class="mr-2 inline-block h-2 w-2 rounded-full" :class="d.online ? 'bg-emerald-500' : 'bg-slate-300'"></span>
-                  {{ d.name }}
-                </td>
-                <td class="px-4 py-3 text-xs text-slate-500">{{ d.os }}/{{ d.arch }}</td>
-                <td class="px-4 py-3 font-mono text-xs">{{ d.virtual_ip }}<span v-if="d.is_fixed_ip" class="ml-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:bg-indigo-950">固定</span></td>
-                <td class="px-4 py-3 text-xs">
-                  <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="natInfo(d.last_nat_type).cls">
-                    {{ natInfo(d.last_nat_type).grade }} · {{ natInfo(d.last_nat_type).label }}
-                  </span>
-                </td>
-                <td class="px-4 py-3">
-                  <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="{
-                    'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300': d.approval_status === 'approved',
-                    'bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300': d.approval_status === 'pending',
-                    'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-300': d.approval_status === 'rejected' || d.approval_status === 'blocked'
-                  }">{{ d.approval_status }}</span>
-                </td>
-                <td class="px-4 py-3">
-                  <div class="flex items-center gap-2 text-xs">
-                    <button @click="approve(d.id, 'approved')" class="flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-emerald-700 hover:bg-emerald-100"><CheckCircle2 class="h-3.5 w-3.5" /> 通过</button>
-                    <button @click="approve(d.id, 'rejected')" class="flex items-center gap-1 rounded-lg bg-amber-50 px-2 py-1 text-amber-700 hover:bg-amber-100"><XCircle class="h-3.5 w-3.5" /> 拒绝</button>
-                    <button @click="approve(d.id, 'blocked')" class="flex items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-rose-700 hover:bg-rose-100"><Ban class="h-3.5 w-3.5" /> 封禁</button>
-                    <button @click="bindIp(d)" class="rounded-lg border border-slate-200 px-2 py-1 hover:bg-slate-50 dark:border-slate-700">固定IP</button>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="!devices.length"><td colspan="6" class="px-4 py-8 text-center text-sm text-slate-400">暂无注册设备</td></tr>
-            </tbody>
-          </table>
+        <!-- Devices (Grouped by machine_id with search & ban/multi-connect controls) -->
+        <div v-if="tab === 'devices'" class="space-y-4">
+          <div class="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <input
+              v-model="deviceSearch"
+              placeholder="搜索机器码 / 机器名 / 虚拟IP / 公网IP / 端口..."
+              class="min-w-[240px] flex-1 rounded-xl border border-slate-300 bg-transparent px-3.5 py-2 text-sm outline-none focus:border-indigo-500 dark:border-slate-700"
+            />
+            <select v-model="deviceFilter" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700">
+              <option value="all">全部状态</option>
+              <option value="online">仅在线</option>
+              <option value="pending">待审批</option>
+              <option value="machine_banned">已封禁机器码</option>
+              <option value="ip_banned">已封禁 IP</option>
+              <option value="multi_blocked">已禁多开</option>
+            </select>
+            <div class="text-xs text-slate-500">共 {{ groupedDevices.length }} 台机器</div>
+          </div>
+
+          <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <table class="w-full text-left text-sm">
+              <thead class="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
+                <tr>
+                  <th class="px-4 py-3">机器 / 机器码</th>
+                  <th class="px-4 py-3">平台 / 端口</th>
+                  <th class="px-4 py-3">虚拟 IP / 公网 IP</th>
+                  <th class="px-4 py-3">NAT 评级</th>
+                  <th class="px-4 py-3">策略 / 封禁</th>
+                  <th class="px-4 py-3">管控操作</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                <template v-for="g in groupedDevices" :key="g.key">
+                  <tr class="hover:bg-slate-50/60 dark:hover:bg-slate-950/40">
+                    <td class="px-4 py-3">
+                      <div class="flex items-center gap-2 font-medium">
+                        <span class="inline-block h-2 w-2 rounded-full" :class="g.online ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                        <span>{{ g.name }}</span>
+                        <span v-if="g.items.length > 1" class="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-600 dark:bg-indigo-950">
+                          {{ g.items.length }} 条记录
+                        </span>
+                      </div>
+                      <div class="mt-0.5 font-mono text-[11px] text-slate-400">
+                        {{ g.machine_id ? `机器码: ${g.machine_id}` : '旧版客户端（未上报机器码）' }}
+                      </div>
+                    </td>
+                    <td class="px-4 py-3 text-xs text-slate-500">
+                      <div>{{ g.os }}/{{ g.arch }}</div>
+                      <div class="mt-0.5 font-mono text-[11px] text-indigo-600">
+                        {{ g.ui_ports_list.length ? `UI端口: ${g.ui_ports_list.join(', ')}` : 'UI端口: -' }}
+                      </div>
+                    </td>
+                    <td class="px-4 py-3 font-mono text-xs">
+                      <div>{{ g.virtual_ips.join(', ') || '-' }}</div>
+                      <div class="mt-0.5 text-[11px] text-slate-400">{{ g.last_public_ip ? `公网: ${g.last_public_ip}` : '公网: -' }}</div>
+                    </td>
+                    <td class="px-4 py-3 text-xs">
+                      <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="natInfo(g.last_nat_type).cls">
+                        {{ natInfo(g.last_nat_type).grade }} · {{ natInfo(g.last_nat_type).label }}
+                      </span>
+                    </td>
+                    <td class="px-4 py-3 text-[11px]">
+                      <div class="flex flex-wrap gap-1">
+                        <span v-if="g.machine_banned" class="rounded-full bg-rose-100 px-2 py-0.5 font-medium text-rose-700">机器已封禁</span>
+                        <span v-if="g.ip_banned" class="rounded-full bg-rose-100 px-2 py-0.5 font-medium text-rose-700">IP已封禁</span>
+                        <span v-if="g.block_multi_connect" class="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-700">已禁多开</span>
+                        <span v-if="!g.machine_banned && !g.ip_banned && !g.block_multi_connect" class="rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700">正常</span>
+                      </div>
+                    </td>
+                    <td class="px-4 py-3">
+                      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                        <button @click="toggleBanMachine(g)" :class="g.machine_banned ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'" class="rounded-lg px-2 py-1 hover:opacity-80">
+                          {{ g.machine_banned ? '解封机器' : '封禁机器' }}
+                        </button>
+                        <button @click="toggleMultiConnect(g)" :class="g.block_multi_connect ? 'bg-indigo-600 text-white' : 'bg-amber-50 text-amber-700'" class="rounded-lg px-2 py-1 hover:opacity-80">
+                          {{ g.block_multi_connect ? '允许N开' : '禁多开' }}
+                        </button>
+                        <button v-if="g.last_public_ip" @click="toggleBanIp(g)" :class="g.ip_banned ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'" class="rounded-lg px-2 py-1 hover:opacity-80">
+                          {{ g.ip_banned ? '解封IP' : '封禁IP' }}
+                        </button>
+                        <button @click="toggleExpandMachine(g.key)" class="rounded-lg border border-slate-200 px-2 py-1 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">
+                          {{ expandedMachines[g.key] ? '收起' : `明细(${g.items.length})` }}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr v-if="expandedMachines[g.key]" v-for="d in g.items" :key="d.id" class="bg-slate-50/70 text-xs dark:bg-slate-950/60">
+                    <td class="px-8 py-2 font-mono text-slate-500">
+                      <span class="mr-1.5 inline-block h-1.5 w-1.5 rounded-full" :class="d.online ? 'bg-emerald-500' : 'bg-slate-300'"></span>
+                      ID: {{ d.id.slice(0, 8) }} · {{ d.name }}
+                    </td>
+                    <td class="px-4 py-2 font-mono text-slate-500">端口: {{ d.ui_port || '-' }}</td>
+                    <td class="px-4 py-2 font-mono">{{ d.virtual_ip }}<span v-if="d.is_fixed_ip" class="ml-1 rounded bg-indigo-50 px-1 text-[10px] text-indigo-600">固定</span></td>
+                    <td class="px-4 py-2 text-slate-500">{{ d.approval_status }}</td>
+                    <td class="px-4 py-2 text-slate-400">{{ d.last_seen_at ? d.last_seen_at.slice(0, 19).replace('T', ' ') : '-' }}</td>
+                    <td class="px-4 py-2">
+                      <div class="flex items-center gap-1.5">
+                        <button @click="approve(d.id, 'approved')" class="rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">通过</button>
+                        <button @click="approve(d.id, 'rejected')" class="rounded bg-amber-50 px-2 py-0.5 text-amber-700">拒绝</button>
+                        <button @click="approve(d.id, 'blocked')" class="rounded bg-rose-50 px-2 py-0.5 text-rose-700">封禁</button>
+                        <button @click="bindIp(d)" class="rounded border border-slate-200 px-2 py-0.5 dark:border-slate-700">固定IP</button>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+                <tr v-if="!groupedDevices.length"><td colspan="6" class="px-4 py-8 text-center text-sm text-slate-400">暂无匹配设备</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <!-- Users -->

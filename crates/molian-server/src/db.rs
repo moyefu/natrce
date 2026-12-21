@@ -168,13 +168,28 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             ip TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         )"#,
+        r#"CREATE TABLE IF NOT EXISTS banned_machines (
+            machine_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS banned_ips (
+            ip TEXT PRIMARY KEY,
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS machine_policies (
+            machine_id TEXT PRIMARY KEY,
+            block_multi_connect INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )"#,
     ];
 
     for sql in stmts {
         sqlx::query(sql).execute(pool).await?;
     }
 
-    // 兼容已有 SQLite 数据库：安全补充房间号/密码/房主设备/模式列
+    // 兼容已有 SQLite 数据库：安全补充房间号/密码/房主设备/模式列 & 设备机器码/端口/公网IP
     let alter_stmts = [
         "ALTER TABLE networks ADD COLUMN room_code TEXT",
         "ALTER TABLE networks ADD COLUMN room_pin_hash TEXT",
@@ -183,6 +198,9 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE networks ADD COLUMN allow_multi_subnet INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE networks ADD COLUMN room_version INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE networks ADD COLUMN host_last_reason TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE devices ADD COLUMN machine_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE devices ADD COLUMN ui_port INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE devices ADD COLUMN last_public_ip TEXT NOT NULL DEFAULT ''",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_networks_room_code ON networks(room_code) WHERE room_code IS NOT NULL",
     ];
     for sql in alter_stmts {

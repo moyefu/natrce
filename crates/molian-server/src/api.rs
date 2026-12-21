@@ -81,6 +81,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/rooms/{id}", delete(admin_delete_room))
         .route("/api/admin/rooms/{id}/relay", patch(admin_toggle_room_relay))
         .route("/api/admin/rooms/{id}/multi-subnet", patch(admin_toggle_room_multi_subnet))
+        .route("/api/admin/bans", get(list_bans))
+        .route("/api/admin/bans/machine", post(toggle_ban_machine))
+        .route("/api/admin/bans/ip", post(toggle_ban_ip))
+        .route("/api/admin/machines/{machine_id}/policy", patch(update_machine_policy))
         .route("/api/admin/audit-logs", get(list_audit_logs))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/networks/{id}", patch(update_network))
@@ -596,6 +600,154 @@ struct AuditLogDto {
     action: String,
     target: String,
     created_at: String,
+}
+
+async fn list_bans(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<serde_json::Value> {
+    let _admin = require_admin(&state, &headers)?;
+    let machines: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT machine_id, reason, created_at FROM banned_machines ORDER BY created_at DESC")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default();
+    let ips: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT ip, reason, created_at FROM banned_ips ORDER BY created_at DESC")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default();
+    Ok(Json(json!({
+        "machines": machines.into_iter().map(|(id, r, t)| json!({ "machine_id": id, "reason": r, "created_at": t })).collect::<Vec<_>>(),
+        "ips": ips.into_iter().map(|(ip, r, t)| json!({ "ip": ip, "reason": r, "created_at": t })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct BanMachineReq {
+    machine_id: String,
+    banned: bool,
+    reason: Option<String>,
+}
+
+async fn toggle_ban_machine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BanMachineReq>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let mid = req.machine_id.trim();
+    if mid.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "machine_id 不能为空"));
+    }
+    if req.banned {
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "INSERT INTO banned_machines (machine_id, reason, created_at) VALUES (?, ?, ?)
+             ON CONFLICT(machine_id) DO UPDATE SET reason = excluded.reason",
+        )
+        .bind(mid)
+        .bind(req.reason.as_deref().unwrap_or(""))
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+        let devs: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM devices WHERE machine_id = ?")
+                .bind(mid)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default();
+        for (did,) in devs {
+            state.hub.kick_device(&did, "machine_banned", "该机器码已被管理员封禁").await;
+            state.hub.unregister(&did).await;
+        }
+    } else {
+        let _ = sqlx::query("DELETE FROM banned_machines WHERE machine_id = ?")
+            .bind(mid)
+            .execute(&state.pool)
+            .await;
+    }
+    write_audit(&state.pool, Some(&admin.sub), if req.banned { "ban_machine" } else { "unban_machine" }, mid, "").await;
+    Ok(Json(json!({ "ok": true, "machine_id": mid, "banned": req.banned })))
+}
+
+#[derive(Deserialize)]
+struct BanIpReq {
+    ip: String,
+    banned: bool,
+    reason: Option<String>,
+}
+
+async fn toggle_ban_ip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BanIpReq>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let ip = req.ip.trim();
+    if ip.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "IP 不能为空"));
+    }
+    if req.banned {
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "INSERT INTO banned_ips (ip, reason, created_at) VALUES (?, ?, ?)
+             ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason",
+        )
+        .bind(ip)
+        .bind(req.reason.as_deref().unwrap_or(""))
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+        let devs: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM devices WHERE last_public_ip = ?")
+                .bind(ip)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default();
+        for (did,) in devs {
+            state.hub.kick_device(&did, "ip_banned", &format!("当前 IP {} 已被管理员封禁", ip)).await;
+            state.hub.unregister(&did).await;
+        }
+    } else {
+        let _ = sqlx::query("DELETE FROM banned_ips WHERE ip = ?")
+            .bind(ip)
+            .execute(&state.pool)
+            .await;
+    }
+    write_audit(&state.pool, Some(&admin.sub), if req.banned { "ban_ip" } else { "unban_ip" }, ip, "").await;
+    Ok(Json(json!({ "ok": true, "ip": ip, "banned": req.banned })))
+}
+
+#[derive(Deserialize)]
+struct MachinePolicyReq {
+    block_multi_connect: bool,
+}
+
+async fn update_machine_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(machine_id): Path<String>,
+    Json(req): Json<MachinePolicyReq>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers)?;
+    let now = Utc::now().to_rfc3339();
+    let val = if req.block_multi_connect { 1 } else { 0 };
+    let _ = sqlx::query(
+        "INSERT INTO machine_policies (machine_id, block_multi_connect, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(machine_id) DO UPDATE SET block_multi_connect = excluded.block_multi_connect, updated_at = excluded.updated_at",
+    )
+    .bind(machine_id.trim())
+    .bind(val)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    write_audit(
+        &state.pool,
+        Some(&admin.sub),
+        "update_machine_policy",
+        &format!("{}:{}", machine_id.trim(), req.block_multi_connect),
+        "",
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "machine_id": machine_id.trim(), "block_multi_connect": req.block_multi_connect })))
 }
 
 async fn list_audit_logs(
@@ -1263,6 +1415,12 @@ struct DeviceDto {
     name: String,
     os: String,
     arch: String,
+    machine_id: String,
+    ui_port: u16,
+    last_public_ip: String,
+    machine_banned: bool,
+    ip_banned: bool,
+    block_multi_connect: bool,
     virtual_ip: String,
     is_fixed_ip: bool,
     approval_status: String,
@@ -1277,10 +1435,10 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> ApiResult<Vec<DeviceDto>> {
     let claims = extract_claims(&state, &headers)?;
-    let rows: Vec<(String, i64, String, String, String, String, String, String, i64, String, String, Option<String>, String)> =
+    let rows: Vec<(String, i64, String, String, String, String, String, String, i64, String, String, Option<String>, String, String, i64, String)> =
         if claims.user_role() == UserRole::Admin {
             sqlx::query_as(
-                "SELECT id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at
+                "SELECT id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at, machine_id, ui_port, last_public_ip
                  FROM devices ORDER BY created_at DESC",
             )
             .fetch_all(&state.pool)
@@ -1288,7 +1446,7 @@ async fn list_devices(
             .unwrap_or_default()
         } else {
             sqlx::query_as(
-                "SELECT id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at
+                "SELECT id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at, machine_id, ui_port, last_public_ip
                  FROM devices WHERE user_id = ? ORDER BY created_at DESC",
             )
             .bind(&claims.sub)
@@ -1297,9 +1455,37 @@ async fn list_devices(
             .unwrap_or_default()
         };
 
+    let banned_machines: std::collections::HashSet<String> =
+        sqlx::query_as::<_, (String,)>("SELECT machine_id FROM banned_machines")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+    let banned_ips: std::collections::HashSet<String> =
+        sqlx::query_as::<_, (String,)>("SELECT ip FROM banned_ips")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+    let policies: std::collections::HashMap<String, bool> =
+        sqlx::query_as::<_, (String, i64)>("SELECT machine_id, block_multi_connect FROM machine_policies")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(m, b)| (m, b != 0))
+            .collect();
+
     let mut out = Vec::with_capacity(rows.len());
-    for (id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at) in rows {
+    for (id, short_id, user_id, network_id, name, os, arch, virtual_ip, is_fixed_ip, approval_status, last_nat_type, last_seen_at, created_at, machine_id, ui_port, last_public_ip) in rows {
         let online = state.hub.is_online(&id).await;
+        let machine_banned = !machine_id.is_empty() && banned_machines.contains(&machine_id);
+        let ip_banned = !last_public_ip.is_empty() && banned_ips.contains(&last_public_ip);
+        let block_multi_connect = policies.get(&machine_id).copied().unwrap_or(false);
         out.push(DeviceDto {
             id,
             short_id: short_id as u64,
@@ -1308,6 +1494,12 @@ async fn list_devices(
             name,
             os,
             arch,
+            machine_id,
+            ui_port: ui_port.max(0) as u16,
+            last_public_ip,
+            machine_banned,
+            ip_banned,
+            block_multi_connect,
             virtual_ip,
             is_fixed_ip: is_fixed_ip != 0,
             approval_status,
@@ -1327,6 +1519,8 @@ struct RegisterDeviceReq {
     os: Option<String>,
     arch: Option<String>,
     public_key: String,
+    machine_id: Option<String>,
+    ui_port: Option<u16>,
 }
 
 async fn register_device(
@@ -1335,6 +1529,19 @@ async fn register_device(
     Json(req): Json<RegisterDeviceReq>,
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
+    let machine_id = req.machine_id.as_deref().unwrap_or("").trim().to_string();
+    let ui_port = req.ui_port.unwrap_or(0) as i64;
+    if !machine_id.is_empty() {
+        let banned: Option<(String,)> =
+            sqlx::query_as("SELECT machine_id FROM banned_machines WHERE machine_id = ? LIMIT 1")
+                .bind(&machine_id)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+        if banned.is_some() {
+            return Err(err_resp(StatusCode::FORBIDDEN, "该机器码已被管理员封禁"));
+        }
+    }
     let net_row: Option<(String, String, i64)> =
         sqlx::query_as("SELECT owner_id, cidr, require_approval FROM networks WHERE id = ?")
             .bind(&req.network_id)
@@ -1369,13 +1576,19 @@ async fn register_device(
                 .await;
             status = "approved".to_string();
         }
-        let _ = sqlx::query("UPDATE devices SET name = ?, os = ?, arch = ? WHERE id = ?")
-            .bind(req.name.trim())
-            .bind(req.os.unwrap_or_default())
-            .bind(req.arch.unwrap_or_default())
-            .bind(&id)
-            .execute(&state.pool)
-            .await;
+        let _ = sqlx::query(
+            "UPDATE devices SET name = ?, os = ?, arch = ?, machine_id = CASE WHEN ? != '' THEN ? ELSE machine_id END, ui_port = CASE WHEN ? > 0 THEN ? ELSE ui_port END WHERE id = ?",
+        )
+        .bind(req.name.trim())
+        .bind(req.os.unwrap_or_default())
+        .bind(req.arch.unwrap_or_default())
+        .bind(&machine_id)
+        .bind(&machine_id)
+        .bind(ui_port)
+        .bind(ui_port)
+        .bind(&id)
+        .execute(&state.pool)
+        .await;
         return Ok(Json(json!({
             "id": id,
             "short_id": short_id,
@@ -1399,8 +1612,8 @@ async fn register_device(
     let now = Utc::now().to_rfc3339();
 
     sqlx::query(
-        "INSERT INTO devices (id, short_id, user_id, network_id, name, os, arch, public_key, virtual_ip, is_fixed_ip, approval_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        "INSERT INTO devices (id, short_id, user_id, network_id, name, os, arch, public_key, virtual_ip, is_fixed_ip, approval_status, machine_id, ui_port, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(short_id)
@@ -1412,6 +1625,8 @@ async fn register_device(
     .bind(req.public_key.trim())
     .bind(&virtual_ip)
     .bind(approval.as_str())
+    .bind(&machine_id)
+    .bind(ui_port)
     .bind(&now)
     .execute(&state.pool)
     .await
