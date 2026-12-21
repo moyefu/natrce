@@ -69,7 +69,7 @@
 
 1. **服务端**：参考 [docs/deploy.md](docs/deploy.md) 部署并执行：
    ```bash
-   ./molian-server install --mode public --listen 127.0.0.1:28681 --udp-port 23478 --stun-host stun.moyefu.cn
+   ./molian-server install --mode public --listen 0.0.0.0:28681 --udp-port 23478 --stun-host stun.moyefu.cn
    ```
 2. **客户端**：
    ```bash

@@ -24,7 +24,7 @@
 
 ```bash
 # 服务端安装为开机自启服务并立即启动
-./molian-server install --mode public --listen 127.0.0.1:28681 --udp-port 23478 --stun-host stun.moyefu.cn --db /opt/molian/molian.db
+./molian-server install --mode public --listen 0.0.0.0:28681 --udp-port 23478 --stun-host stun.moyefu.cn --db /opt/molian/molian.db
 
 # 常用控制命令（客户端与服务端一致）
 ./molian-server status     # 查看运行状态
@@ -61,7 +61,7 @@ journalctl -u molian-server -n 30 --no-pager
    ```bash
    /opt/molian/molian-server install \
      --mode public \
-     --listen 127.0.0.1:28681 \
+     --listen 0.0.0.0:28681 \
      --udp-port 23478 \
      --stun-host stun.moyefu.cn \
      --db /opt/molian/molian-public.db
@@ -106,7 +106,7 @@ journalctl -u molian-server -n 30 --no-pager
 ```bash
 /opt/molian/molian-server install \
   --mode self_hosted \
-  --listen 127.0.0.1:28681 \
+  --listen 0.0.0.0:28681 \
   --udp-port 23478 \
   --db /opt/molian/molian-self.db
 ```
