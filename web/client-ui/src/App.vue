@@ -272,7 +272,7 @@ async function toggleUnattended() {
       next
         ? (status.value.role === 'host'
             ? '已开启无人值守：下次启动将自动开房'
-            : '已开启无人值守：后台重连（Web 操作时暂停，60秒无操作恢复）')
+            : '已开启无人值守：启动立即自动重连（主动离开房间将自动关闭）')
         : '已关闭无人值守模式',
     )
     await refresh()
@@ -500,7 +500,7 @@ onUnmounted(() => {
             @click="toggleUnattended"
             class="rounded-xl border px-3 py-2 text-xs font-medium transition"
             :class="status.unattended_enabled ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'"
-            :title="status.role === 'host' ? '启动后自动开房' : '60秒无Web操作自动尝试重连'"
+            :title="status.role === 'host' ? '启动后自动开房' : '启动立即自动重连，主动离开将自动关闭'"
           >
             {{ status.unattended_enabled ? '无人值守：开' : '无人值守：关' }}
           </button>

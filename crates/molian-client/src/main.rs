@@ -1099,10 +1099,11 @@ async fn leave_room(State(state): State<AppState>, headers: HeaderMap) -> Result
     rt.room_has_pin = false;
     rt.allow_multi_subnet = false;
     rt.tun_error = None;
+    rt.persisted.unattended_enabled = false;
     rt.last_ui_activity = std::time::Instant::now();
     rt.peers.clear();
     rt.status_text = "未接入房间".to_string();
-    rt.log("已断开并返回大厅");
+    rt.log("已断开并返回大厅（已自动关闭无人值守）");
     rt.sync_and_save();
     Ok(Json(json!({ "ok": true })))
 }
@@ -1284,8 +1285,8 @@ async fn set_unattended(
 
 /// 无人值守守护循环：
 /// - 房主：客户端启动后立即自动开房并连接；
-/// - 房客：在未连接且距离上次 Web 面板操作满 60 秒后，每 5 秒尝试重连目标房间；
-///   若用户正在操作 Web 面板（60 秒内）或已连上其他房间，自动暂停/停止。
+/// - 房客：客户端启动后立即执行第一次连接尝试；若房主暂时离线则每 10 秒重试；
+///   用户主动在 Web 端点击「断开并返回大厅」会自动关闭无人值守，不会擅自重连。
 async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest::Client) {
     // 1. 启动即时检查房主无人值守
     let boot = {
@@ -1316,10 +1317,14 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
         return;
     }
 
-    // 2. 房客后台循环：闲置 >= 60s 无 Web 操作时自动尝试连接上次房间
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+    // 2. 房客启动立即执行首次尝试，之后每 10 秒重试（主动离开房间会关闭无人值守）
+    let mut first_run = true;
     loop {
-        ticker.tick().await;
+        if !first_run {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+        first_run = false;
+
         let maybe_target = {
             let rt = rt_arc.read().await;
             if !rt.persisted.unattended_enabled
@@ -1328,8 +1333,6 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
                 || rt.config.token.is_empty()
                 || rt.persisted.unattended_room_code.is_empty()
             {
-                None
-            } else if rt.last_ui_activity.elapsed().as_secs() < 60 {
                 None
             } else {
                 Some((
@@ -1371,7 +1374,6 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
             register_self_device(&http, &server_url, &token, &net_id, &device_name, &public_key).await
         {
             let mut rt = rt_arc.write().await;
-            // 二次确认期间用户没有手动切房或关闭无人值守
             if rt.connected || !rt.persisted.unattended_enabled {
                 continue;
             }
