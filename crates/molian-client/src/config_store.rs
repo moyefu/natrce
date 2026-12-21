@@ -100,15 +100,12 @@ impl PersistedClientConfig {
     }
 }
 
-/// 采集当前设备唯一指纹（绑定机器，配置文件复制到其他设备将无法解密）
+/// 采集当前设备唯一指纹（绑定机器硬件/系统 ID，不依赖 shell 环境变量 USER，避免 systemd 与交互终端不一致）
 fn machine_fingerprint() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_default();
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
         .unwrap_or_default();
 
     #[cfg(target_os = "windows")]
@@ -141,7 +138,7 @@ fn machine_fingerprint() -> String {
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let machine_id = std::env::var("HOME").unwrap_or_default();
 
-    format!("molian|{}|{}|{}|{}|{}", os, arch, machine_id, host, user)
+    format!("molian|{}|{}|{}|{}", os, arch, machine_id, host)
 }
 
 fn current_machine_key() -> [u8; 32] {
