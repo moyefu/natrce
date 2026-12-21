@@ -23,9 +23,39 @@ pub struct OnlinePeer {
 pub struct SignalingHub {
     /// device_id -> OnlinePeer
     peers: RwLock<HashMap<String, OnlinePeer>>,
+    /// network_id -> 30s host disconnect grace timer task
+    grace_tasks: RwLock<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 impl SignalingHub {
+    pub async fn cancel_host_grace(&self, network_id: &str) {
+        if let Some(handle) = self.grace_tasks.write().await.remove(network_id) {
+            handle.abort();
+        }
+    }
+
+    pub async fn set_host_grace(&self, network_id: String, handle: tokio::task::JoinHandle<()>) {
+        if let Some(prev) = self.grace_tasks.write().await.insert(network_id, handle) {
+            prev.abort();
+        }
+    }
+
+    /// 向房间内所有在线房客（排除房主设备）下发 RoomClosed 通知
+    pub async fn kick_network_guests(
+        &self,
+        network_id: &str,
+        exclude_host_device_id: Option<&str>,
+        reason: &str,
+        message: &str,
+    ) {
+        let msg = serde_json::to_string(&ServerSignal::RoomClosed {
+            reason: reason.to_string(),
+            message: message.to_string(),
+        })
+        .unwrap_or_default();
+        self.broadcast_network(network_id, exclude_host_device_id, &msg)
+            .await;
+    }
     pub async fn online_count(&self) -> usize {
         self.peers.read().await.len()
     }
@@ -195,6 +225,7 @@ pub async fn handle_signaling_socket(
                 public_addrs,
                 lan_addrs,
                 ipv6_addrs,
+                room_version,
                 ..
             } => {
                 let claims = match verify_jwt(&jwt_secret, &token) {
@@ -212,9 +243,9 @@ pub async fn handle_signaling_socket(
                     }
                 };
 
-                let row: Option<(String, i64, String, String, String, String, String)> =
+                let row: Option<(String, i64, String, String, String, String, String, i64, Option<String>)> =
                     sqlx::query_as(
-                        "SELECT d.id, d.short_id, d.name, d.virtual_ip, d.approval_status, n.cidr, d.user_id
+                        "SELECT d.id, d.short_id, d.name, d.virtual_ip, d.approval_status, n.cidr, d.user_id, n.room_version, n.host_device_id
                          FROM devices d JOIN networks n ON n.id = d.network_id
                          WHERE d.id = ? AND d.network_id = ?",
                     )
@@ -224,7 +255,7 @@ pub async fn handle_signaling_socket(
                     .await
                     .unwrap_or(None);
 
-                let Some((dev_id, short_id_i64, dev_name, vip, status, net_cidr, owner_id)) = row
+                let Some((dev_id, short_id_i64, dev_name, vip, status, net_cidr, owner_id, db_room_version_i64, host_device_id)) = row
                 else {
                     let _ = tx.send(
                         serde_json::to_string(&ServerSignal::Error {
@@ -256,6 +287,30 @@ pub async fn handle_signaling_socket(
                         .unwrap_or_default(),
                     );
                     break;
+                }
+
+                let db_room_version = db_room_version_i64.max(1) as u64;
+                let is_host_device = host_device_id.as_deref() == Some(dev_id.as_str());
+                if !is_host_device {
+                    if let Some(client_ver) = room_version {
+                        if client_ver != 0 && client_ver != db_room_version {
+                            close_reason = "room_config_changed";
+                            let _ = tx.send(
+                                serde_json::to_string(&ServerSignal::RoomClosed {
+                                    reason: "room_config_changed".to_string(),
+                                    message: "房主已变更房间类型或密码，请重新校验加入".to_string(),
+                                })
+                                .unwrap_or_default(),
+                            );
+                            break;
+                        }
+                    }
+                } else {
+                    hub.cancel_host_grace(&network_id).await;
+                    let _ = sqlx::query("UPDATE networks SET host_last_reason = 'online' WHERE id = ?")
+                        .bind(&network_id)
+                        .execute(&pool)
+                        .await;
                 }
 
                 let now = Utc::now().to_rfc3339();
@@ -309,6 +364,7 @@ pub async fn handle_signaling_socket(
                     network_cidr: net_cidr,
                     server_mode: forced_mode.as_str().to_string(),
                     relay_enabled,
+                    room_version: db_room_version,
                     peers,
                 })
                 .unwrap_or_default();
@@ -442,6 +498,39 @@ pub async fn handle_signaling_socket(
 
     if let Some(dev_id) = authed_device_id {
         hub.unregister(&dev_id).await;
+        if let Some(net_id) = authed_network_id {
+            let host_row: Option<(Option<String>, String)> =
+                sqlx::query_as("SELECT host_device_id, host_last_reason FROM networks WHERE id = ?")
+                    .bind(&net_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap_or(None);
+            if let Some((Some(hdev), last_reason)) = host_row {
+                if hdev == dev_id && last_reason != "closed" && last_reason != "config_changed" {
+                    let _ = sqlx::query("UPDATE networks SET host_last_reason = 'offline' WHERE id = ?")
+                        .bind(&net_id)
+                        .execute(&pool)
+                        .await;
+                    let hub_grace = Arc::clone(&hub);
+                    let net_grace = net_id.clone();
+                    let hdev_grace = dev_id.clone();
+                    let handle = tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        if !hub_grace.is_online(&hdev_grace).await {
+                            hub_grace
+                                .kick_network_guests(
+                                    &net_grace,
+                                    Some(&hdev_grace),
+                                    "host_offline_timeout",
+                                    "房主离线超时（30秒），房间已自动断开",
+                                )
+                                .await;
+                        }
+                    });
+                    hub.set_host_grace(net_id, handle).await;
+                }
+            }
+        }
         info!("signaling socket closed: device={} reason={}", dev_id, close_reason);
     } else {
         info!("signaling socket closed before auth: reason={}", close_reason);

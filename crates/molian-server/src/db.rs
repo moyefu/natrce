@@ -95,6 +95,8 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             host_device_id TEXT,
             require_approval INTEGER NOT NULL DEFAULT 1,
             allow_relay INTEGER NOT NULL DEFAULT 1,
+            room_version INTEGER NOT NULL DEFAULT 1,
+            host_last_reason TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
         )"#,
@@ -179,6 +181,8 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE networks ADD COLUMN host_device_id TEXT",
         "ALTER TABLE networks ADD COLUMN room_mode TEXT NOT NULL DEFAULT 'port_forward'",
         "ALTER TABLE networks ADD COLUMN allow_multi_subnet INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE networks ADD COLUMN room_version INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE networks ADD COLUMN host_last_reason TEXT NOT NULL DEFAULT ''",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_networks_room_code ON networks(room_code) WHERE room_code IS NOT NULL",
     ];
     for sql in alter_stmts {

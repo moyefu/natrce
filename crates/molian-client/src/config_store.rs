@@ -35,6 +35,8 @@ pub struct PersistedClientConfig {
     pub room_code: String,
     #[serde(default)]
     pub room_mode: String,
+    #[serde(default)]
+    pub room_version: u64,
     /// 独立控制台访问密码（与墨连账号密码分开；存储在机器绑定 MLENC1 密文中）
     #[serde(default)]
     pub console_password: String,
@@ -50,6 +52,8 @@ pub struct PersistedClientConfig {
     pub unattended_network_id: String,
     #[serde(default)]
     pub unattended_room_mode: String,
+    #[serde(default)]
+    pub unattended_room_pin: String,
     #[serde(default)]
     pub unattended_cidr: String,
     pub subnet_routes: Vec<String>,
@@ -77,6 +81,7 @@ impl Default for PersistedClientConfig {
             role: "none".to_string(),
             room_code: String::new(),
             room_mode: "port_forward".to_string(),
+            room_version: 0,
             console_password: String::new(),
             unattended_enabled: false,
             unattended_role: String::new(),
@@ -84,6 +89,7 @@ impl Default for PersistedClientConfig {
             unattended_room_code: String::new(),
             unattended_network_id: String::new(),
             unattended_room_mode: String::new(),
+            unattended_room_pin: String::new(),
             unattended_cidr: String::new(),
             subnet_routes: Vec::new(),
             port_forwards: Vec::new(),

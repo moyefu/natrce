@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State, WebSocketUpgrade},
+    extract::{Path, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{delete, get, patch, post},
@@ -88,6 +88,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/networks/{id}/invites", post(create_invite))
         .route("/api/invites/accept", post(accept_invite))
         .route("/api/rooms/join", post(join_room_by_code))
+        .route("/api/rooms/close", post(close_room))
+        .route("/api/rooms/status", get(room_status))
         .route("/api/devices", get(list_devices).post(register_device))
         .route("/api/devices/{id}/approve", post(approve_device))
         .route("/api/devices/{id}/ip", patch(update_device_ip))
@@ -761,28 +763,44 @@ async fn create_network(
                 .await
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
         };
-        let existing_pin: (Option<String>, String) =
-            sqlx::query_as("SELECT room_pin_hash, cidr FROM networks WHERE id = ?")
+        let existing_meta: (Option<String>, String, String, Option<String>, i64) =
+            sqlx::query_as("SELECT room_pin_hash, cidr, room_mode, host_device_id, room_version FROM networks WHERE id = ?")
                 .bind(&id)
                 .fetch_one(&state.pool)
                 .await
-                .unwrap_or((None, "10.144.0.0/24".to_string()));
+                .unwrap_or((None, "10.144.0.0/24".to_string(), "port_forward".to_string(), None, 1));
+        let (existing_pin_hash, existing_cidr, existing_mode, existing_host_dev, cur_version) = existing_meta;
+
         // 仅当调用方显式传入 room_pin 字段时才更新密码（防止仅回写 host_device_id 时误清空密码）
+        let pin_changed = if let Some(ref raw_pin) = req.room_pin {
+            let trimmed = raw_pin.trim();
+            match &existing_pin_hash {
+                Some(h) if !h.is_empty() => trimmed.is_empty() || !verify_password(trimmed, h),
+                _ => !trimmed.is_empty(),
+            }
+        } else {
+            false
+        };
+        let mode_changed = existing_mode != room_mode;
+        let config_changed = pin_changed || mode_changed;
+        let next_version = if config_changed { cur_version + 1 } else { cur_version };
+
         let next_pin = if req.room_pin.is_some() {
             pin_hash.clone()
         } else {
-            existing_pin.0
+            existing_pin_hash
         };
         let next_cidr = req
             .cidr
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&existing_pin.1)
+            .unwrap_or(&existing_cidr)
             .to_string();
+        let next_reason = if config_changed { "config_changed" } else { "online" };
 
         sqlx::query(
-            "UPDATE networks SET name = ?, cidr = ?, room_code = ?, room_mode = ?, room_pin_hash = ?, host_device_id = COALESCE(?, host_device_id), require_approval = ? WHERE id = ?",
+            "UPDATE networks SET name = ?, cidr = ?, room_code = ?, room_mode = ?, room_pin_hash = ?, host_device_id = COALESCE(?, host_device_id), require_approval = ?, room_version = ?, host_last_reason = ? WHERE id = ?",
         )
         .bind(req.name.trim())
         .bind(&next_cidr)
@@ -791,10 +809,25 @@ async fn create_network(
         .bind(&next_pin)
         .bind(&req.host_device_id)
         .bind(require_approval)
+        .bind(next_version)
+        .bind(next_reason)
         .bind(&id)
         .execute(&state.pool)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+        if config_changed {
+            let exclude = req.host_device_id.as_deref().or(existing_host_dev.as_deref());
+            state
+                .hub
+                .kick_network_guests(
+                    &id,
+                    exclude,
+                    "room_config_changed",
+                    "房主已变更房间类型或密码，请重新校验加入",
+                )
+                .await;
+        }
 
         let cur_multi: (i64,) =
             sqlx::query_as("SELECT allow_multi_subnet FROM networks WHERE id = ?")
@@ -809,6 +842,7 @@ async fn create_network(
             "cidr": next_cidr,
             "room_code": room_code,
             "room_mode": room_mode,
+            "room_version": next_version,
             "has_pin": next_pin.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
             "allow_multi_subnet": cur_multi.0 != 0,
             "reused": true,
@@ -851,6 +885,7 @@ async fn create_network(
         "cidr": cidr,
         "room_code": room_code,
         "room_mode": room_mode,
+        "room_version": 1,
         "has_pin": pin_hash.is_some(),
         "allow_multi_subnet": allow_multi_subnet != 0,
         "reused": false,
@@ -869,24 +904,36 @@ async fn update_room_pin(
     Json(req): Json<UpdateRoomPinReq>,
 ) -> ApiResult<serde_json::Value> {
     let claims = extract_claims(&state, &headers)?;
-    let row: Option<(String,)> = sqlx::query_as("SELECT owner_id FROM networks WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.pool)
-        .await
-        .unwrap_or(None);
-    let Some((owner_id,)) = row else {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT owner_id, host_device_id FROM networks WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((owner_id, host_device_id)) = row else {
         return Err(err_resp(StatusCode::NOT_FOUND, "房间不存在"));
     };
     if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
         return Err(err_resp(StatusCode::FORBIDDEN, "仅房主或管理员可修改房间密码"));
     }
     let pin_hash = validate_pin(&req.room_pin)?;
-    sqlx::query("UPDATE networks SET room_pin_hash = ? WHERE id = ?")
-        .bind(&pin_hash)
-        .bind(&id)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sqlx::query(
+        "UPDATE networks SET room_pin_hash = ?, room_version = room_version + 1, host_last_reason = 'config_changed' WHERE id = ?",
+    )
+    .bind(&pin_hash)
+    .bind(&id)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .hub
+        .kick_network_guests(
+            &id,
+            host_device_id.as_deref(),
+            "room_config_changed",
+            "房主已修改房间密码，请重新输入密码加入",
+        )
+        .await;
     Ok(Json(json!({ "ok": true, "has_pin": pin_hash.is_some() })))
 }
 
@@ -909,14 +956,14 @@ async fn join_room_by_code(
     if !state.limiter.check(&format!("room_join:{}", claims.sub), 20, 300) {
         return Err(err_resp(StatusCode::TOO_MANY_REQUESTS, "尝试加入过于频繁，请稍后再试"));
     }
-    let row: Option<(String, String, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, owner_id, name, cidr, room_mode, room_pin_hash, host_device_id FROM networks WHERE room_code = ? LIMIT 1",
+    let row: Option<(String, String, String, String, String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+        "SELECT id, owner_id, name, cidr, room_mode, room_pin_hash, host_device_id, room_version FROM networks WHERE room_code = ? LIMIT 1",
     )
     .bind(code)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
-    let Some((net_id, owner_id, name, cidr, room_mode, pin_hash, host_device_id)) = row else {
+    let Some((net_id, owner_id, name, cidr, room_mode, pin_hash, host_device_id, room_version)) = row else {
         return Err(err_resp(StatusCode::NOT_FOUND, "未找到该 8 位房间号"));
     };
 
@@ -959,7 +1006,133 @@ async fn join_room_by_code(
         "cidr": cidr,
         "room_code": code,
         "room_mode": room_mode,
+        "room_version": room_version.max(1),
         "is_owner": owner_id == claims.sub,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CloseRoomReq {
+    network_id: String,
+}
+
+/// 房主主动关闭房间：立即标记 host_last_reason='closed' 并踢出所有在线房客
+async fn close_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CloseRoomReq>,
+) -> ApiResult<serde_json::Value> {
+    let claims = extract_claims(&state, &headers)?;
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT owner_id, host_device_id FROM networks WHERE id = ?")
+            .bind(req.network_id.trim())
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((owner_id, host_device_id)) = row else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "房间不存在"));
+    };
+    if owner_id != claims.sub && claims.user_role() != UserRole::Admin {
+        return Err(err_resp(StatusCode::FORBIDDEN, "仅房主可关闭房间"));
+    }
+    state.hub.cancel_host_grace(req.network_id.trim()).await;
+    let _ = sqlx::query("UPDATE networks SET host_last_reason = 'closed' WHERE id = ?")
+        .bind(req.network_id.trim())
+        .execute(&state.pool)
+        .await;
+    state
+        .hub
+        .kick_network_guests(
+            req.network_id.trim(),
+            host_device_id.as_deref(),
+            "host_closed",
+            "房主已主动关闭房间",
+        )
+        .await;
+    Ok(Json(json!({ "ok": true, "last_reason": "closed" })))
+}
+
+#[derive(Deserialize)]
+struct RoomStatusQuery {
+    room_code: String,
+    room_mode: Option<String>,
+    pin: Option<String>,
+}
+
+/// 查询房号在线状态、最后一次断线/关闭原因以及模式+密码一致性校验
+async fn room_status(
+    State(state): State<AppState>,
+    Query(q): Query<RoomStatusQuery>,
+) -> ApiResult<serde_json::Value> {
+    let code = q.room_code.trim();
+    if code.len() != 8 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "房间号必须是 8 位纯数字"));
+    }
+    let row: Option<(String, String, Option<String>, Option<String>, i64, String)> = sqlx::query_as(
+        "SELECT id, room_mode, room_pin_hash, host_device_id, room_version, host_last_reason FROM networks WHERE room_code = ? LIMIT 1",
+    )
+    .bind(code)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((net_id, room_mode, pin_hash, host_device_id, room_version, host_last_reason)) = row
+    else {
+        return Ok(Json(json!({
+            "exists": false,
+            "room_code": code,
+            "host_online": false,
+            "last_reason": "not_found",
+            "consistent": false,
+        })));
+    };
+
+    let host_online = if let Some(ref hdev) = host_device_id {
+        state.hub.is_online(hdev).await
+    } else {
+        !state.hub.peers_in_network(&net_id, "").await.is_empty()
+    };
+
+    let has_pin = pin_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let mode_match = q
+        .room_mode
+        .as_deref()
+        .map(|m| m.trim().is_empty() || m.trim() == room_mode)
+        .unwrap_or(true);
+    let pin_match = if let Some(ref supplied_raw) = q.pin {
+        let supplied = supplied_raw.trim();
+        if let Some(ref hash) = pin_hash {
+            if hash.is_empty() {
+                supplied.is_empty()
+            } else {
+                !supplied.is_empty() && verify_password(supplied, hash)
+            }
+        } else {
+            supplied.is_empty()
+        }
+    } else {
+        !has_pin
+    };
+
+    let last_reason = if host_online {
+        "online".to_string()
+    } else if host_last_reason.is_empty() {
+        "offline".to_string()
+    } else {
+        host_last_reason
+    };
+
+    Ok(Json(json!({
+        "exists": true,
+        "room_code": code,
+        "host_online": host_online,
+        "last_reason": last_reason,
+        "room_mode": room_mode,
+        "room_version": room_version.max(1),
+        "has_pin": has_pin,
+        "mode_match": mode_match,
+        "pin_match": pin_match,
+        "consistent": host_online && mode_match && pin_match,
     })))
 }
 

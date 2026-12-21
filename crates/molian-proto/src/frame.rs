@@ -37,6 +37,14 @@ pub enum MessageType {
     StunResponse = 7,
     /// 会话密钥轮换通知
     Rekey = 8,
+    /// P2P TCP 端口映射：打开流（payload: JSON { stream_id, target }）
+    TcpOpen = 9,
+    /// P2P TCP 端口映射：打开确认（payload: JSON { stream_id, ok, error }）
+    TcpOpenAck = 10,
+    /// P2P TCP 端口映射：数据帧（payload: [stream_id: 4B BE][data...]）
+    TcpData = 11,
+    /// P2P TCP 端口映射：关闭流（payload: [stream_id: 4B BE]）
+    TcpClose = 12,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -52,6 +60,10 @@ impl TryFrom<u8> for MessageType {
             6 => Ok(MessageType::StunRequest),
             7 => Ok(MessageType::StunResponse),
             8 => Ok(MessageType::Rekey),
+            9 => Ok(MessageType::TcpOpen),
+            10 => Ok(MessageType::TcpOpenAck),
+            11 => Ok(MessageType::TcpData),
+            12 => Ok(MessageType::TcpClose),
             other => Err(FrameError::UnknownMessageType(other)),
         }
     }

@@ -89,7 +89,7 @@ const status = ref({
 
 const logs = ref([])
 const newRoute = ref('')
-const newFwd = ref({ name: '', protocol: 'tcp', local_port: 8080, remote_vip: '10.144.0.3', remote_port: 80, enabled: true })
+const newFwd = ref({ name: '', protocol: 'tcp', bind_addr: '0.0.0.0', local_port: 8080, remote_vip: '10.144.0.1', remote_port: 80, enabled: true })
 let timer = null
 
 function notify(msg) {
@@ -350,7 +350,7 @@ function removeRoute(idx) {
 function addForward() {
   if (!newFwd.value.name.trim()) return notify('请填写规则名称')
   status.value.config.port_forwards.push({ ...newFwd.value })
-  newFwd.value = { name: '', protocol: 'tcp', local_port: 8080, remote_vip: '10.144.0.3', remote_port: 80, enabled: true }
+  newFwd.value = { name: '', protocol: 'tcp', bind_addr: '0.0.0.0', local_port: 8080, remote_vip: '10.144.0.1', remote_port: 80, enabled: true }
 }
 
 function transportLabel(t) {
@@ -672,18 +672,22 @@ onUnmounted(() => {
 
       <div v-if="tab === 'mode' && status.room_mode === 'port_forward'" class="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 dark:border-slate-800 dark:bg-slate-900">
         <div>
-          <h3 class="font-semibold">本地 TCP 端口映射（房主与加入方均可用 · 免网卡）</h3>
-          <p class="mt-0.5 text-xs text-slate-500">保存后立即启动真实本地监听器并显示运行状态；若端口被占用会在此明确报错。</p>
+          <h3 class="font-semibold">P2P 加密 TCP 端口映射（房主与加入方均可用 · 免网卡）</h3>
+          <p class="mt-0.5 text-xs text-slate-500">本地监听后经 X25519 + ChaCha20-Poly1305 隧道直达远端节点目标端口（默认 0.0.0.0 允许局域网访问）。</p>
         </div>
-        <div class="grid gap-2 sm:grid-cols-5">
+        <div class="grid gap-2 sm:grid-cols-6">
           <input v-model="newFwd.name" placeholder="名称 (如 NAS)" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
+          <select v-model="newFwd.bind_addr" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700">
+            <option value="0.0.0.0">0.0.0.0 (局域网)</option>
+            <option value="127.0.0.1">127.0.0.1 (仅本机)</option>
+          </select>
           <select v-model="newFwd.protocol" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700">
             <option value="tcp">TCP</option>
           </select>
           <input v-model.number="newFwd.local_port" type="number" placeholder="本地端口" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
-          <input v-model="newFwd.remote_vip" placeholder="目标IP" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700" />
+          <input v-model="newFwd.remote_vip" placeholder="对端虚拟IP" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700" />
           <div class="flex gap-2">
-            <input v-model.number="newFwd.remote_port" type="number" placeholder="目标端口" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
+            <input v-model.number="newFwd.remote_port" type="number" placeholder="远端端口" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
             <button @click="addForward" class="rounded-xl bg-indigo-600 px-3 text-white"><Plus class="h-4 w-4" /></button>
           </div>
         </div>
@@ -691,7 +695,7 @@ onUnmounted(() => {
           <div v-for="(f, idx) in status.config.port_forwards" :key="idx" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5 dark:bg-slate-800">
             <div class="flex items-center gap-2">
               <span class="font-semibold">{{ f.name }}</span>
-              <span class="font-mono text-slate-500">127.0.0.1:{{ f.local_port }} → {{ f.remote_vip }}:{{ f.remote_port }}</span>
+              <span class="font-mono text-slate-500">{{ f.bind_addr || '0.0.0.0' }}:{{ f.local_port }} → [{{ f.remote_vip }}]:{{ f.remote_port }}</span>
               <span v-if="forwardStatusFor(f)?.active" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">监听中</span>
               <span v-else-if="forwardStatusFor(f)?.error" class="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700">失败：{{ forwardStatusFor(f).error }}</span>
             </div>

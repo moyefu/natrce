@@ -19,10 +19,12 @@ use axum::{
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use molian_proto::{NatType, TransportKind, TunnelPreference};
-use molian_tun::{proxy::spawn_tcp_forwarder, TunConfig, VirtualNic};
+use molian_tun::{TunConfig, VirtualNic};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::RwLock;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
@@ -106,14 +108,40 @@ pub struct ClientConfigState {
     pub port_forwards: Vec<PortForwardRule>,
 }
 
+fn default_bind_addr() -> String {
+    "0.0.0.0".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PortForwardRule {
     pub name: String,
     pub protocol: String,
+    #[serde(default = "default_bind_addr")]
+    pub bind_addr: String,
     pub local_port: u16,
     pub remote_vip: String,
     pub remote_port: u16,
     pub enabled: bool,
+}
+
+#[derive(Debug)]
+pub enum P2pForwardCmd {
+    Open {
+        stream_id: u32,
+        target_vip: String,
+        target_addr: String,
+        data_tx: mpsc::UnboundedSender<Vec<u8>>,
+        close_tx: mpsc::UnboundedSender<Option<String>>,
+    },
+    Data {
+        stream_id: u32,
+        target_vip: String,
+        payload: Vec<u8>,
+    },
+    Close {
+        stream_id: u32,
+        target_vip: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,7 +195,9 @@ pub struct RuntimeState {
     pub room_code: String,
     /// "port_forward" (免网卡) | "subnet" (创建真实 tun-rs 虚拟网卡)
     pub room_mode: String,
+    pub room_version: u64,
     pub room_has_pin: bool,
+    pub p2p_forward_tx: Option<mpsc::UnboundedSender<P2pForwardCmd>>,
     pub allow_multi_subnet: bool,
     pub last_ui_activity: std::time::Instant,
     pub connected: bool,
@@ -209,6 +239,7 @@ impl RuntimeState {
         self.persisted.role = self.role.clone();
         self.persisted.room_code = self.room_code.clone();
         self.persisted.room_mode = self.room_mode.clone();
+        self.persisted.room_version = self.room_version;
         self.persisted.subnet_routes = self.config.subnet_routes.clone();
         self.persisted.port_forwards = self.config.port_forwards.clone();
         let _ = save_config(&self.config_path, &self.persisted);
@@ -330,23 +361,18 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
         if !rule.enabled {
             continue;
         }
-        let bind_addr = format!("127.0.0.1:{}", rule.local_port);
-        let target_addr = format!("{}:{}", rule.remote_vip.trim(), rule.remote_port);
-        match spawn_tcp_forwarder(bind_addr.clone(), target_addr.clone()).await {
-            Ok(h) => {
-                handles.push(h);
-                log_lines.push(format!(
-                    "端口映射已启动: {} ({} -> {})",
-                    rule.name, bind_addr, target_addr
-                ));
-                statuses.push(ForwardStatus {
-                    name: rule.name,
-                    local_port: rule.local_port,
-                    target: target_addr,
-                    active: true,
-                    error: None,
-                });
-            }
+        let bind_host = if rule.bind_addr.trim().is_empty() {
+            "0.0.0.0"
+        } else {
+            rule.bind_addr.trim()
+        };
+        let bind_addr = format!("{}:{}", bind_host, rule.local_port);
+        let target_vip = rule.remote_vip.trim().to_string();
+        let target_addr = format!("127.0.0.1:{}", rule.remote_port);
+        let display_target = format!("{}:{}", target_vip, rule.remote_port);
+
+        let listener = match TcpListener::bind(&bind_addr).await {
+            Ok(l) => l,
             Err(e) => {
                 let err_msg = e.to_string();
                 error!("端口映射启动失败 {}: {}", bind_addr, err_msg);
@@ -357,12 +383,106 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                 statuses.push(ForwardStatus {
                     name: rule.name,
                     local_port: rule.local_port,
-                    target: target_addr,
+                    target: display_target,
                     active: false,
                     error: Some(err_msg),
                 });
+                continue;
             }
-        }
+        };
+
+        log_lines.push(format!(
+            "P2P 端口映射已启动: {} ({} -> [{}]:{})",
+            rule.name, bind_addr, target_vip, rule.remote_port
+        ));
+        statuses.push(ForwardStatus {
+            name: rule.name,
+            local_port: rule.local_port,
+            target: display_target,
+            active: true,
+            error: None,
+        });
+
+        let rt_fwd = Arc::clone(rt_arc);
+        let h = tokio::spawn(async move {
+            loop {
+                let (stream, _peer) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let fwd_tx = { rt_fwd.read().await.p2p_forward_tx.clone() };
+                let Some(fwd_tx) = fwd_tx else {
+                    continue;
+                };
+                let stream_id: u32 = rand::random();
+                let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                let (close_tx, mut close_rx) = mpsc::unbounded_channel::<Option<String>>();
+                if fwd_tx
+                    .send(P2pForwardCmd::Open {
+                        stream_id,
+                        target_vip: target_vip.clone(),
+                        target_addr: target_addr.clone(),
+                        data_tx,
+                        close_tx,
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                let tv_read = target_vip.clone();
+                let tv_close = target_vip.clone();
+                let tx_read = fwd_tx.clone();
+                let tx_close = fwd_tx.clone();
+                tokio::spawn(async move {
+                    let (mut rd, mut wr) = stream.into_split();
+                    let read_task = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        loop {
+                            match rd.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if tx_read
+                                        .send(P2pForwardCmd::Data {
+                                            stream_id,
+                                            target_vip: tv_read.clone(),
+                                            payload: buf[..n].to_vec(),
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx_close.send(P2pForwardCmd::Close {
+                            stream_id,
+                            target_vip: tv_close,
+                        });
+                    });
+                    let write_task = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                chunk = data_rx.recv() => {
+                                    match chunk {
+                                        Some(bytes) => {
+                                            if wr.write_all(&bytes).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                _ = close_rx.recv() => {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    let _ = tokio::join!(read_task, write_task);
+                });
+            }
+        });
+        handles.push(h);
     }
 
     let mut rt = rt_arc.write().await;
@@ -563,6 +683,8 @@ async fn main() -> Result<()> {
         } else {
             persisted.room_mode.clone()
         },
+        room_version: persisted.room_version,
+        p2p_forward_tx: None,
         persisted,
         config,
         public_key,
@@ -1233,6 +1355,11 @@ async fn join_room(
         rt.config.network_id = net_id.clone();
         rt.config.device_id = device_id.clone();
         rt.virtual_ip = virtual_ip.clone();
+        if let Some(ref raw_pin) = req.room_pin {
+            rt.persisted.unattended_room_pin = raw_pin.trim().to_string();
+        } else {
+            rt.persisted.unattended_room_pin.clear();
+        }
         if rt.persisted.unattended_enabled {
             rt.persisted.unattended_role = "member".to_string();
             rt.persisted.unattended_room_code = room_code.clone();
@@ -1263,8 +1390,31 @@ async fn join_room(
 
 async fn leave_room(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiErr> {
     let _sid = require_ui_auth(&state, &headers).await?;
+    let host_close_info = {
+        let rt = state.rt.read().await;
+        if rt.role == "host" && !rt.config.network_id.is_empty() && !rt.config.token.is_empty() {
+            Some((
+                rt.config.server_url.clone(),
+                rt.config.token.clone(),
+                rt.config.network_id.clone(),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some((server_url, token, network_id)) = host_close_info {
+        let url = format!("{}/api/rooms/close", server_url.trim_end_matches('/'));
+        let _ = state
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({ "network_id": network_id }))
+            .send()
+            .await;
+    }
     let mut rt = state.rt.write().await;
     rt.connected = false;
+    rt.p2p_forward_tx = None;
     rt.stop_forwarders();
     if let Some(task) = rt.sig_task.take() {
         task.abort();
@@ -1274,6 +1424,7 @@ async fn leave_room(State(state): State<AppState>, headers: HeaderMap) -> Result
     }
     rt.role = "none".to_string();
     rt.room_code.clear();
+    rt.room_version = 0;
     rt.room_has_pin = false;
     rt.allow_multi_subnet = false;
     rt.tun_error = None;
@@ -1461,6 +1612,18 @@ async fn set_unattended(
     })))
 }
 
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 /// 无人值守守护循环：
 /// - 房主：客户端启动后立即自动开房并连接；
 /// - 房客：客户端启动后立即执行第一次连接尝试；若房主暂时离线则每 10 秒重试；
@@ -1519,19 +1682,59 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
                     rt.config.device_name.clone(),
                     rt.public_key.clone(),
                     rt.persisted.unattended_room_code.clone(),
+                    rt.persisted.unattended_room_mode.clone(),
+                    rt.persisted.unattended_room_pin.clone(),
                 ))
             }
         };
 
-        let Some((server_url, token, device_name, public_key, room_code)) = maybe_target else {
+        let Some((server_url, token, device_name, public_key, room_code, saved_mode, saved_pin)) = maybe_target else {
             continue;
         };
+
+        // 先通过服务端一致性检测接口检查房间在线状态、最后断线原因、模式与密码一致性
+        let status_url = format!(
+            "{}/api/rooms/status?room_code={}&room_mode={}&pin={}",
+            server_url.trim_end_matches('/'),
+            room_code,
+            saved_mode,
+            urlencoding_simple(&saved_pin)
+        );
+        if let Ok(sresp) = http.get(&status_url).send().await {
+            if let Ok(sval) = sresp.json::<serde_json::Value>().await {
+                let exists = sval.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !exists {
+                    continue;
+                }
+                let mode_match = sval.get("mode_match").and_then(|v| v.as_bool()).unwrap_or(true);
+                let pin_match = sval.get("pin_match").and_then(|v| v.as_bool()).unwrap_or(true);
+                if !mode_match || !pin_match {
+                    let mut rt = rt_arc.write().await;
+                    rt.persisted.unattended_enabled = false;
+                    let reason = if !mode_match && !pin_match {
+                        "房间类型和密码均已变更"
+                    } else if !mode_match {
+                        "房间类型已变更"
+                    } else {
+                        "房间密码已变更"
+                    };
+                    rt.status_text = format!("无人值守已停止：{}", reason);
+                    rt.log(format!("无人值守已停止：{}，请重新确认后手动加入房间 {}", reason, room_code));
+                    rt.sync_and_save();
+                    continue;
+                }
+                let host_online = sval.get("host_online").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !host_online {
+                    continue;
+                }
+            }
+        }
 
         let join_url = format!("{}/api/rooms/join", server_url.trim_end_matches('/'));
         let Ok(resp) = http
             .post(&join_url)
             .bearer_auth(&token)
-            .json(&json!({ "room_code": room_code }))
+            .json(&json!({ "room_code": room_code, "room_pin": if saved_pin.is_empty() { serde_json::Value::Null } else { json!(saved_pin) } }))
             .send()
             .await
         else {
@@ -1545,6 +1748,7 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
         };
         let net_id = val.get("network_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mode = val.get("room_mode").and_then(|v| v.as_str()).unwrap_or("port_forward").to_string();
+        let ver = val.get("room_version").and_then(|v| v.as_u64()).unwrap_or(0);
         if net_id.is_empty() {
             continue;
         }
@@ -1558,6 +1762,7 @@ async fn run_unattended_watcher(rt_arc: Arc<RwLock<RuntimeState>>, http: reqwest
             rt.role = "member".to_string();
             rt.room_code = room_code.clone();
             rt.room_mode = mode;
+            rt.room_version = ver;
             rt.config.network_id = net_id;
             rt.config.device_id = device_id;
             rt.virtual_ip = virtual_ip;

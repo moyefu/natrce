@@ -12,12 +12,232 @@ use molian_proto::{
     ClientSignal, FrameHeader, MessageType, NatType, PacketFrame, PeerEndpointInfo, ServerSignal,
     TransportKind, TunnelPreference,
 };
-use tokio::net::{lookup_host, UdpSocket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, warn};
 
-use crate::{PeerView, RuntimeState};
+use crate::{P2pForwardCmd, PeerView, RuntimeState};
+
+#[derive(Clone)]
+struct LocalStreamSink {
+    data_tx: mpsc::UnboundedSender<Vec<u8>>,
+    close_tx: mpsc::UnboundedSender<Option<String>>,
+}
+
+async fn send_encrypted_to_peer(
+    sessions: &Arc<RwLock<HashMap<String, PeerDataSession>>>,
+    target_device_id: &str,
+    msg_type: MessageType,
+    payload: &[u8],
+    my_sid: u64,
+    udp_tx: &mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+    ws_tx: &mpsc::UnboundedSender<String>,
+    relay_flag: &Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    let target = {
+        let map = sessions.read().await;
+        map.get(target_device_id)
+            .map(|s| (Arc::clone(&s.cipher), s.direct_addr))
+    };
+    let Some((cipher, direct_addr)) = target else {
+        return false;
+    };
+    let Ok((nonce, ct)) = cipher.encrypt(payload) else {
+        return false;
+    };
+    let frame = PacketFrame::new(FrameHeader::new(msg_type, my_sid, nonce), Bytes::from(ct));
+    let Ok(encoded) = frame.encode() else {
+        return false;
+    };
+    if let Some(addr) = direct_addr {
+        udp_tx.send((encoded, addr)).is_ok()
+    } else if relay_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        let msg = ClientSignal::RelayPacket {
+            target_device_id: target_device_id.to_string(),
+            payload_b64: B64.encode(&encoded),
+        };
+        if let Ok(txt) = serde_json::to_string(&msg) {
+            ws_tx.send(txt).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+async fn handle_tcp_frame(
+    msg_type: MessageType,
+    from_device_id: String,
+    plaintext: Vec<u8>,
+    tcp_streams: &Arc<RwLock<HashMap<u32, LocalStreamSink>>>,
+    sessions: &Arc<RwLock<HashMap<String, PeerDataSession>>>,
+    local_short_id: &Arc<std::sync::atomic::AtomicU64>,
+    udp_tx: &mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+    ws_tx: &mpsc::UnboundedSender<String>,
+    relay_flag: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    match msg_type {
+        MessageType::TcpOpen => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plaintext) else {
+                return;
+            };
+            let Some(stream_id) = val.get("stream_id").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+                return;
+            };
+            let Some(target) = val.get("target").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                return;
+            };
+            let streams_c = Arc::clone(tcp_streams);
+            let sessions_c = Arc::clone(sessions);
+            let sid_c = Arc::clone(local_short_id);
+            let udp_c = udp_tx.clone();
+            let ws_c = ws_tx.clone();
+            let relay_c = Arc::clone(relay_flag);
+            tokio::spawn(async move {
+                match TcpStream::connect(&target).await {
+                    Ok(stream) => {
+                        let my_sid = sid_c.load(std::sync::atomic::Ordering::Relaxed);
+                        let ack = serde_json::json!({ "stream_id": stream_id, "ok": true });
+                        let _ = send_encrypted_to_peer(
+                            &sessions_c,
+                            &from_device_id,
+                            MessageType::TcpOpenAck,
+                            ack.to_string().as_bytes(),
+                            my_sid,
+                            &udp_c,
+                            &ws_c,
+                            &relay_c,
+                        )
+                        .await;
+                        let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                        let (close_tx, mut close_rx) = mpsc::unbounded_channel::<Option<String>>();
+                        streams_c.write().await.insert(stream_id, LocalStreamSink { data_tx, close_tx });
+
+                        let (mut rd, mut wr) = stream.into_split();
+                        let sessions_rd = Arc::clone(&sessions_c);
+                        let sid_rd = Arc::clone(&sid_c);
+                        let udp_rd = udp_c.clone();
+                        let ws_rd = ws_c.clone();
+                        let relay_rd = Arc::clone(&relay_c);
+                        let from_rd = from_device_id.clone();
+                        let read_task = tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            loop {
+                                match rd.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let mut out = Vec::with_capacity(4 + n);
+                                        out.extend_from_slice(&stream_id.to_be_bytes());
+                                        out.extend_from_slice(&buf[..n]);
+                                        let my_sid = sid_rd.load(std::sync::atomic::Ordering::Relaxed);
+                                        if !send_encrypted_to_peer(
+                                            &sessions_rd,
+                                            &from_rd,
+                                            MessageType::TcpData,
+                                            &out,
+                                            my_sid,
+                                            &udp_rd,
+                                            &ws_rd,
+                                            &relay_rd,
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let my_sid = sid_rd.load(std::sync::atomic::Ordering::Relaxed);
+                            let _ = send_encrypted_to_peer(
+                                &sessions_rd,
+                                &from_rd,
+                                MessageType::TcpClose,
+                                &stream_id.to_be_bytes(),
+                                my_sid,
+                                &udp_rd,
+                                &ws_rd,
+                                &relay_rd,
+                            )
+                            .await;
+                        });
+                        let write_task = tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    chunk = data_rx.recv() => {
+                                        match chunk {
+                                            Some(bytes) => {
+                                                if wr.write_all(&bytes).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    _ = close_rx.recv() => break,
+                                }
+                            }
+                        });
+                        let _ = tokio::join!(read_task, write_task);
+                        streams_c.write().await.remove(&stream_id);
+                    }
+                    Err(e) => {
+                        warn!("P2P TCP forward target {} failed: {}", target, e);
+                        let my_sid = sid_c.load(std::sync::atomic::Ordering::Relaxed);
+                        let ack = serde_json::json!({ "stream_id": stream_id, "ok": false, "error": e.to_string() });
+                        let _ = send_encrypted_to_peer(
+                            &sessions_c,
+                            &from_device_id,
+                            MessageType::TcpOpenAck,
+                            ack.to_string().as_bytes(),
+                            my_sid,
+                            &udp_c,
+                            &ws_c,
+                            &relay_c,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+        MessageType::TcpOpenAck => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plaintext) else {
+                return;
+            };
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !ok {
+                if let Some(stream_id) = val.get("stream_id").and_then(|v| v.as_u64()).map(|v| v as u32) {
+                    if let Some(sink) = tcp_streams.write().await.remove(&stream_id) {
+                        let err = val.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let _ = sink.close_tx.send(err);
+                    }
+                }
+            }
+        }
+        MessageType::TcpData => {
+            if plaintext.len() < 4 {
+                return;
+            }
+            let stream_id = u32::from_be_bytes([plaintext[0], plaintext[1], plaintext[2], plaintext[3]]);
+            let data = plaintext[4..].to_vec();
+            if let Some(sink) = tcp_streams.read().await.get(&stream_id) {
+                let _ = sink.data_tx.send(data);
+            }
+        }
+        MessageType::TcpClose => {
+            if plaintext.len() < 4 {
+                return;
+            }
+            let stream_id = u32::from_be_bytes([plaintext[0], plaintext[1], plaintext[2], plaintext[3]]);
+            if let Some(sink) = tcp_streams.write().await.remove(&stream_id) {
+                let _ = sink.close_tx.send(None);
+            }
+        }
+        _ => {}
+    }
+}
 
 struct PeerDataSession {
     device_id: String,
@@ -130,7 +350,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
     let mut backoff_secs = 2u64;
 
     loop {
-        let (server_url, stun_addr_cfg, token, device_id, network_id, public_key, preference, local_kp) = {
+        let (server_url, stun_addr_cfg, token, device_id, network_id, public_key, preference, local_kp, room_version) = {
             let guard = rt.read().await;
             if !guard.connected {
                 break;
@@ -144,6 +364,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                 guard.public_key.clone(),
                 guard.config.preference,
                 Arc::new(guard.persisted.keypair()),
+                guard.room_version,
             )
         };
 
@@ -222,18 +443,138 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
             }
         });
 
-        // 共享的对端加密会话表
+        // 共享的对端加密会话表与 TCP 端口映射复用表
         let sessions: Arc<RwLock<HashMap<String, PeerDataSession>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let tcp_streams: Arc<RwLock<HashMap<u32, LocalStreamSink>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let local_short_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let relay_enabled_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tun_tx_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        // 启动 UDP 收包循环：处理 PunchPing / PunchPong / 加密 Data 包
+        let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel::<P2pForwardCmd>();
+        rt.write().await.p2p_forward_tx = Some(fwd_tx);
+
+        // 本地端口映射 -> 对端 P2P E2EE 加密发送任务
+        let fwd_sessions = Arc::clone(&sessions);
+        let fwd_streams = Arc::clone(&tcp_streams);
+        let fwd_sid = Arc::clone(&local_short_id);
+        let fwd_udp_tx = udp_tx.clone();
+        let fwd_ws_tx = ws_tx.clone();
+        let fwd_relay = Arc::clone(&relay_enabled_flag);
+        let fwd_cmd_task = tokio::spawn(async move {
+            while let Some(cmd) = fwd_rx.recv().await {
+                let my_sid = fwd_sid.load(std::sync::atomic::Ordering::Relaxed);
+                match cmd {
+                    P2pForwardCmd::Open {
+                        stream_id,
+                        target_vip,
+                        target_addr,
+                        data_tx,
+                        close_tx,
+                    } => {
+                        let target_dev = {
+                            let map = fwd_sessions.read().await;
+                            target_vip
+                                .parse::<Ipv4Addr>()
+                                .ok()
+                                .and_then(|ip| map.values().find(|s| s.virtual_ip == ip).map(|s| s.device_id.clone()))
+                                .or_else(|| map.values().next().map(|s| s.device_id.clone()))
+                        };
+                        let Some(target_dev_id) = target_dev else {
+                            let _ = close_tx.send(Some("未找到在线目标节点".to_string()));
+                            continue;
+                        };
+                        fwd_streams
+                            .write()
+                            .await
+                            .insert(stream_id, LocalStreamSink { data_tx, close_tx: close_tx.clone() });
+                        let payload = serde_json::json!({ "stream_id": stream_id, "target": target_addr });
+                        if !send_encrypted_to_peer(
+                            &fwd_sessions,
+                            &target_dev_id,
+                            MessageType::TcpOpen,
+                            payload.to_string().as_bytes(),
+                            my_sid,
+                            &fwd_udp_tx,
+                            &fwd_ws_tx,
+                            &fwd_relay,
+                        )
+                        .await
+                        {
+                            fwd_streams.write().await.remove(&stream_id);
+                            let _ = close_tx.send(Some("P2P 通道尚未建立".to_string()));
+                        }
+                    }
+                    P2pForwardCmd::Data {
+                        stream_id,
+                        target_vip,
+                        payload,
+                    } => {
+                        let target_dev = {
+                            let map = fwd_sessions.read().await;
+                            target_vip
+                                .parse::<Ipv4Addr>()
+                                .ok()
+                                .and_then(|ip| map.values().find(|s| s.virtual_ip == ip).map(|s| s.device_id.clone()))
+                                .or_else(|| map.values().next().map(|s| s.device_id.clone()))
+                        };
+                        if let Some(target_dev_id) = target_dev {
+                            let mut out = Vec::with_capacity(4 + payload.len());
+                            out.extend_from_slice(&stream_id.to_be_bytes());
+                            out.extend_from_slice(&payload);
+                            let _ = send_encrypted_to_peer(
+                                &fwd_sessions,
+                                &target_dev_id,
+                                MessageType::TcpData,
+                                &out,
+                                my_sid,
+                                &fwd_udp_tx,
+                                &fwd_ws_tx,
+                                &fwd_relay,
+                            )
+                            .await;
+                        }
+                    }
+                    P2pForwardCmd::Close {
+                        stream_id,
+                        target_vip,
+                    } => {
+                        fwd_streams.write().await.remove(&stream_id);
+                        let target_dev = {
+                            let map = fwd_sessions.read().await;
+                            target_vip
+                                .parse::<Ipv4Addr>()
+                                .ok()
+                                .and_then(|ip| map.values().find(|s| s.virtual_ip == ip).map(|s| s.device_id.clone()))
+                                .or_else(|| map.values().next().map(|s| s.device_id.clone()))
+                        };
+                        if let Some(target_dev_id) = target_dev {
+                            let _ = send_encrypted_to_peer(
+                                &fwd_sessions,
+                                &target_dev_id,
+                                MessageType::TcpClose,
+                                &stream_id.to_be_bytes(),
+                                my_sid,
+                                &fwd_udp_tx,
+                                &fwd_ws_tx,
+                                &fwd_relay,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+
+        // 启动 UDP 收包循环：处理 PunchPing / PunchPong / 加密 Data / Tcp* 复用包
         let udp_recv_sock = Arc::clone(&udp_sock);
         let udp_sessions = Arc::clone(&sessions);
+        let udp_streams = Arc::clone(&tcp_streams);
         let udp_rt = Arc::clone(&rt);
         let udp_reply_tx = udp_tx.clone();
+        let udp_ws_tx = ws_tx.clone();
+        let udp_relay = Arc::clone(&relay_enabled_flag);
         let udp_local_sid = Arc::clone(&local_short_id);
         let udp_reader_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -336,6 +677,43 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                             }
                         }
                     }
+                    MessageType::TcpOpen
+                    | MessageType::TcpOpenAck
+                    | MessageType::TcpData
+                    | MessageType::TcpClose => {
+                        let decrypted = {
+                            let mut map = udp_sessions.write().await;
+                            let mut result = None;
+                            for s in map.values_mut() {
+                                if s.short_id == sender_sid {
+                                    s.direct_addr = Some(src);
+                                    if let Ok(pt) = s.cipher.decrypt(
+                                        frame.header.nonce,
+                                        &frame.payload,
+                                        &mut s.replay,
+                                    ) {
+                                        result = Some((s.device_id.clone(), pt));
+                                    }
+                                    break;
+                                }
+                            }
+                            result
+                        };
+                        if let Some((from_dev_id, pt)) = decrypted {
+                            handle_tcp_frame(
+                                frame.header.msg_type,
+                                from_dev_id,
+                                pt,
+                                &udp_streams,
+                                &udp_sessions,
+                                &udp_local_sid,
+                                &udp_reply_tx,
+                                &udp_ws_tx,
+                                &udp_relay,
+                            )
+                            .await;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -351,6 +729,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
             lan_addrs: Vec::new(),
             ipv6_addrs: Vec::new(),
             preference,
+            room_version: if room_version > 0 { Some(room_version) } else { None },
         };
         if let Ok(text) = serde_json::to_string(&hello) {
             let _ = ws_tx.send(text);
@@ -510,7 +889,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                         continue;
                     };
                     match signal {
-                        ServerSignal::Welcome { short_id, virtual_ip, relay_enabled, peers, server_mode, .. } => {
+                        ServerSignal::Welcome { short_id, virtual_ip, relay_enabled, room_version: srv_ver, peers, server_mode, .. } => {
                             local_short_id.store(short_id, std::sync::atomic::Ordering::Relaxed);
                             relay_enabled_flag.store(relay_enabled, std::sync::atomic::Ordering::Relaxed);
 
@@ -544,6 +923,9 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                             let mut guard = rt.write().await;
                             guard.virtual_ip = virtual_ip.clone();
                             guard.relay_available = relay_enabled;
+                            if srv_ver > 0 {
+                                guard.room_version = srv_ver;
+                            }
                             guard.status_text = format!("已接入 ({})", server_mode);
                             guard.peers = peers.into_iter().map(|p| PeerView {
                                 device_id: p.device_id,
@@ -623,6 +1005,21 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 crate::ensure_tun_open(&rt).await;
                             }
                         }
+                        ServerSignal::RoomClosed { reason, message } => {
+                            let mut guard = rt.write().await;
+                            guard.connected = false;
+                            guard.p2p_forward_tx = None;
+                            guard.stop_forwarders();
+                            if let Some(mut nic) = guard.nic.take() {
+                                nic.close();
+                            }
+                            guard.peers.clear();
+                            guard.status_text = message.clone();
+                            guard.log(format!("房间已断开 [{}]: {}", reason, message));
+                            // 若房主主动关闭或超时，保持无人值守设置由守护循环继续检测/停止；仅在房间变更时等待一致性校验
+                            guard.sync_and_save();
+                            break;
+                        }
                         ServerSignal::PeerOffline { device_id } => {
                             sessions.write().await.remove(&device_id);
                             let mut guard = rt.write().await;
@@ -689,14 +1086,35 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 }
                             };
                             if let Some(pkt) = decrypted {
-                                if let Some(dev) = rt
-                                    .read()
-                                    .await
-                                    .nic
-                                    .as_ref()
-                                    .and_then(|n| n.device_handle())
-                                {
-                                    let _ = dev.send(&pkt);
+                                match frame.header.msg_type {
+                                    MessageType::TcpOpen
+                                    | MessageType::TcpOpenAck
+                                    | MessageType::TcpData
+                                    | MessageType::TcpClose => {
+                                        handle_tcp_frame(
+                                            frame.header.msg_type,
+                                            from_device_id,
+                                            pkt,
+                                            &tcp_streams,
+                                            &sessions,
+                                            &local_short_id,
+                                            &udp_tx,
+                                            &ws_tx,
+                                            &relay_enabled_flag,
+                                        )
+                                        .await;
+                                    }
+                                    _ => {
+                                        if let Some(dev) = rt
+                                            .read()
+                                            .await
+                                            .nic
+                                            .as_ref()
+                                            .and_then(|n| n.device_handle())
+                                        {
+                                            let _ = dev.send(&pkt);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -711,6 +1129,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
         ws_writer_task.abort();
         udp_writer_task.abort();
         udp_reader_task.abort();
+        fwd_cmd_task.abort();
 
         if rt.read().await.connected {
             rt.write().await.status_text = format!("连接断开，{}s 后重连", backoff_secs);

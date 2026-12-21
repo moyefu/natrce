@@ -31,6 +31,8 @@ pub enum ClientSignal {
         lan_addrs: Vec<String>,
         ipv6_addrs: Vec<String>,
         preference: TunnelPreference,
+        #[serde(default)]
+        room_version: Option<u64>,
     },
     /// 心跳上报最新网络状态
     Heartbeat {
@@ -70,7 +72,13 @@ pub enum ServerSignal {
         network_cidr: String,
         server_mode: String,
         relay_enabled: bool,
+        #[serde(default)]
+        room_version: u64,
         peers: Vec<PeerEndpointInfo>,
+    },
+    RoomClosed {
+        reason: String,
+        message: String,
     },
     PeerUpdated {
         peer: PeerEndpointInfo,
