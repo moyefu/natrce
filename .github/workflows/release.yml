@@ -36,26 +36,32 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
+            label: linux-amd64
             os: ubuntu-latest
             use_cross: true
             bins: "molian-server molian-client"
           - target: aarch64-unknown-linux-musl
+            label: linux-arm64
             os: ubuntu-latest
             use_cross: true
             bins: "molian-server molian-client"
           - target: armv7-unknown-linux-musleabihf
+            label: linux-armv7
             os: ubuntu-latest
             use_cross: true
             bins: "molian-client"
           - target: x86_64-pc-windows-msvc
+            label: windows-amd64
             os: windows-latest
             use_cross: false
             bins: "molian-server.exe molian-client.exe"
           - target: aarch64-apple-darwin
+            label: macos-arm64
             os: macos-latest
             use_cross: false
             bins: "molian-server molian-client"
           - target: x86_64-apple-darwin
+            label: macos-amd64
             os: macos-latest
             use_cross: false
             bins: "molian-server molian-client"
@@ -91,11 +97,11 @@ jobs:
             fi
             ext=""
             if [[ "$bin" == *.exe ]]; then ext=".exe"; fi
-            cp "target/${{ matrix.target }}/release/$bin" "out/${pkg}-${{ matrix.target }}${ext}"
+            cp "target/${{ matrix.target }}/release/$bin" "out/${pkg}-${{ matrix.label }}${ext}"
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: bin-${{ matrix.target }}
+          name: bin-${{ matrix.label }}
           path: out/*
 
   build-mips:
@@ -104,9 +110,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - mips-unknown-linux-musl
-          - mipsel-unknown-linux-musl
+        include:
+          - target: mips-unknown-linux-musl
+            label: linux-mips
+          - target: mipsel-unknown-linux-musl
+            label: linux-mipsel
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -124,10 +132,10 @@ jobs:
           set -e
           mkdir -p out
           cross +nightly build -Z build-std=std,panic_abort --release --target "${{ matrix.target }}" -p molian-client
-          cp "target/${{ matrix.target }}/release/molian-client" "out/molian-client-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/molian-client" "out/molian-client-${{ matrix.label }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: bin-${{ matrix.target }}
+          name: bin-${{ matrix.label }}
           path: out/*
 
   build-android:
@@ -161,11 +169,11 @@ jobs:
         working-directory: mobile/android
         run: |
           gradle --no-daemon assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../../molian-android-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../../molian-android.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: molian-android-debug.apk
+          path: molian-android.apk
 
   docker-publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
