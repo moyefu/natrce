@@ -729,7 +729,13 @@ async fn create_network(
         "subnet" => "subnet",
         _ => "port_forward",
     };
-    let cidr = req.cidr.unwrap_or_else(|| "10.144.0.0/24".to_string());
+    let cidr = req
+        .cidr
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("10.144.0.0/24")
+        .to_string();
     let require_approval = if req.require_approval.unwrap_or(false) { 1 } else { 0 };
 
     // 一人一房：同一账号已存在房间时直接复用其固定 8 位房间号，更新名称/模式/密码
