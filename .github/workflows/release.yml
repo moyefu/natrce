@@ -55,6 +55,16 @@ jobs:
             os: windows-latest
             use_cross: false
             bins: "molian-server.exe molian-client.exe"
+          - target: i686-pc-windows-msvc
+            label: windows-386
+            os: windows-latest
+            use_cross: false
+            bins: "molian-server.exe molian-client.exe"
+          - target: aarch64-pc-windows-msvc
+            label: windows-arm64
+            os: windows-latest
+            use_cross: false
+            bins: "molian-server.exe molian-client.exe"
           - target: aarch64-apple-darwin
             label: macos-arm64
             os: macos-latest
