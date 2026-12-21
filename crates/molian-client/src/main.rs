@@ -244,6 +244,7 @@ pub struct RuntimeState {
     pub nic: Option<VirtualNic>,
     pub tun_error: Option<String>,
     pub forward_tasks: Vec<JoinHandle<()>>,
+    pub forward_shutdown: Option<tokio::sync::watch::Sender<bool>>,
     pub forward_statuses: Vec<ForwardStatus>,
     pub sig_task: Option<JoinHandle<()>>,
     pub ui_sessions: HashSet<String>,
@@ -278,6 +279,9 @@ impl RuntimeState {
     }
 
     pub fn stop_forwarders(&mut self) {
+        if let Some(tx) = self.forward_shutdown.take() {
+            let _ = tx.send(true);
+        }
         for task in self.forward_tasks.drain(..) {
             task.abort();
         }
@@ -376,13 +380,24 @@ pub async fn ensure_tun_open(rt_arc: &Arc<RwLock<RuntimeState>>) {
 
 /// 真实启动/重启端口映射 TCP 监听器并回显每条规则状态
 pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
-    let (old_tasks, is_pf, rules) = {
+    let (old_tasks, is_pf, rules, shut_rx_base) = {
         let mut rt = rt_arc.write().await;
+        // 广播关闭信号，立即切断所有存量转发的 Keep-Alive TCP 长连接（防止旧连接串台）
+        if let Some(tx) = rt.forward_shutdown.take() {
+            let _ = tx.send(true);
+        }
         let old_tasks: Vec<JoinHandle<()>> = rt.forward_tasks.drain(..).collect();
         rt.forward_statuses.clear();
         let is_pf = rt.room_mode == "port_forward";
         let rules = rt.config.port_forwards.clone();
-        (old_tasks, is_pf, rules)
+        let shut_rx_base = if is_pf {
+            let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+            rt.forward_shutdown = Some(shut_tx);
+            Some(shut_rx)
+        } else {
+            None
+        };
+        (old_tasks, is_pf, rules, shut_rx_base)
     };
 
     // 确保旧 TcpListener 任务完全退出并释放端口，避免同端口热重载触发 os error 10048 / 98
@@ -394,6 +409,9 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
     if !is_pf {
         return;
     }
+    let Some(shut_rx_base) = shut_rx_base else {
+        return;
+    };
 
     let mut handles = Vec::new();
     let mut statuses = Vec::new();
@@ -446,11 +464,15 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
         });
 
         let rt_fwd = Arc::clone(rt_arc);
+        let mut shut_rx_accept = shut_rx_base.clone();
         let h = tokio::spawn(async move {
             loop {
-                let (stream, _peer) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(_) => break,
+                let (stream, _peer) = tokio::select! {
+                    res = listener.accept() => match res {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    },
+                    _ = shut_rx_accept.changed() => break,
                 };
                 let fwd_tx = { rt_fwd.read().await.p2p_forward_tx.clone() };
                 let Some(fwd_tx) = fwd_tx else {
@@ -477,30 +499,53 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                 let tv_close = target_vip.clone();
                 let tx_read = fwd_tx.clone();
                 let tx_close = fwd_tx.clone();
+                let mut shut_rx_conn = shut_rx_accept.clone();
                 tokio::spawn(async move {
                     // 等待远端 TcpOpenAck 确认目标端口已连通，避免首包 TcpData 抢跑丢失
-                    match tokio::time::timeout(std::time::Duration::from_secs(6), ack_rx).await {
-                        Ok(Ok(Ok(()))) => {}
-                        _ => return,
+                    tokio::select! {
+                        res = tokio::time::timeout(std::time::Duration::from_secs(6), ack_rx) => {
+                            match res {
+                                Ok(Ok(Ok(()))) => {}
+                                _ => {
+                                    let _ = tx_close.send(P2pForwardCmd::Close {
+                                        stream_id,
+                                        target_vip: tv_close,
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+                        _ = shut_rx_conn.changed() => {
+                            let _ = tx_close.send(P2pForwardCmd::Close {
+                                stream_id,
+                                target_vip: tv_close,
+                            });
+                            return;
+                        }
                     }
                     let (mut rd, mut wr) = stream.into_split();
+                    let mut shut_rx_rd = shut_rx_conn.clone();
+                    let mut shut_rx_wr = shut_rx_conn;
                     let read_task = tokio::spawn(async move {
                         let mut buf = vec![0u8; 1200];
                         loop {
-                            match rd.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if tx_read
-                                        .send(P2pForwardCmd::Data {
-                                            stream_id,
-                                            target_vip: tv_read.clone(),
-                                            payload: buf[..n].to_vec(),
-                                        })
-                                        .is_err()
-                                    {
-                                        break;
+                            tokio::select! {
+                                res = rd.read(&mut buf) => match res {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if tx_read
+                                            .send(P2pForwardCmd::Data {
+                                                stream_id,
+                                                target_vip: tv_read.clone(),
+                                                payload: buf[..n].to_vec(),
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
-                                }
+                                },
+                                _ = shut_rx_rd.changed() => break,
                             }
                         }
                         let _ = tx_close.send(P2pForwardCmd::Close {
@@ -524,8 +569,12 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                                 _ = close_rx.recv() => {
                                     break;
                                 }
+                                _ = shut_rx_wr.changed() => {
+                                    break;
+                                }
                             }
                         }
+                        let _ = wr.shutdown().await;
                     });
                     let _ = tokio::join!(read_task, write_task);
                 });
@@ -762,6 +811,7 @@ async fn main() -> Result<()> {
         nic: None,
         tun_error: None,
         forward_tasks: Vec::new(),
+        forward_shutdown: None,
         forward_statuses: Vec::new(),
         sig_task: None,
         ui_sessions: HashSet::new(),
