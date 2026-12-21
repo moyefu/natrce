@@ -161,6 +161,7 @@ pub enum P2pForwardCmd {
         target_addr: String,
         data_tx: mpsc::UnboundedSender<Vec<u8>>,
         close_tx: mpsc::UnboundedSender<Option<String>>,
+        ack_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     Data {
         stream_id: u32,
@@ -446,6 +447,7 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                 let stream_id: u32 = rand::random();
                 let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Vec<u8>>();
                 let (close_tx, mut close_rx) = mpsc::unbounded_channel::<Option<String>>();
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
                 if fwd_tx
                     .send(P2pForwardCmd::Open {
                         stream_id,
@@ -453,6 +455,7 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                         target_addr: target_addr.clone(),
                         data_tx,
                         close_tx,
+                        ack_tx,
                     })
                     .is_err()
                 {
@@ -463,6 +466,11 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                 let tx_read = fwd_tx.clone();
                 let tx_close = fwd_tx.clone();
                 tokio::spawn(async move {
+                    // 等待远端 TcpOpenAck 确认目标端口已连通，避免首包 TcpData 抢跑丢失
+                    match tokio::time::timeout(std::time::Duration::from_secs(6), ack_rx).await {
+                        Ok(Ok(Ok(()))) => {}
+                        _ => return,
+                    }
                     let (mut rd, mut wr) = stream.into_split();
                     let read_task = tokio::spawn(async move {
                         let mut buf = vec![0u8; 4096];

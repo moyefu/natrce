@@ -1201,6 +1201,9 @@ async fn close_room(
             "房主已主动关闭房间",
         )
         .await;
+    if let Some(ref hdev) = host_device_id {
+        state.hub.unregister(hdev).await;
+    }
     Ok(Json(json!({ "ok": true, "last_reason": "closed" })))
 }
 

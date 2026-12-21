@@ -20,10 +20,10 @@ use tracing::{debug, warn};
 
 use crate::{P2pForwardCmd, PeerView, RuntimeState};
 
-#[derive(Clone)]
 struct LocalStreamSink {
     data_tx: mpsc::UnboundedSender<Vec<u8>>,
     close_tx: mpsc::UnboundedSender<Option<String>>,
+    ack_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 async fn send_encrypted_to_peer(
@@ -114,7 +114,7 @@ async fn handle_tcp_frame(
                         .await;
                         let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Vec<u8>>();
                         let (close_tx, mut close_rx) = mpsc::unbounded_channel::<Option<String>>();
-                        streams_c.write().await.insert(stream_id, LocalStreamSink { data_tx, close_tx });
+                        streams_c.write().await.insert(stream_id, LocalStreamSink { data_tx, close_tx, ack_tx: None });
 
                         let (mut rd, mut wr) = stream.into_split();
                         let sessions_rd = Arc::clone(&sessions_c);
@@ -207,12 +207,19 @@ async fn handle_tcp_frame(
                 return;
             };
             let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !ok {
-                if let Some(stream_id) = val.get("stream_id").and_then(|v| v.as_u64()).map(|v| v as u32) {
-                    if let Some(sink) = tcp_streams.write().await.remove(&stream_id) {
-                        let err = val.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let _ = sink.close_tx.send(err);
+            if let Some(stream_id) = val.get("stream_id").and_then(|v| v.as_u64()).map(|v| v as u32) {
+                if ok {
+                    if let Some(sink) = tcp_streams.write().await.get_mut(&stream_id) {
+                        if let Some(ack) = sink.ack_tx.take() {
+                            let _ = ack.send(Ok(()));
+                        }
                     }
+                } else if let Some(mut sink) = tcp_streams.write().await.remove(&stream_id) {
+                    let err = val.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    if let Some(ack) = sink.ack_tx.take() {
+                        let _ = ack.send(Err(err.clone().unwrap_or_else(|| "远端连接失败".to_string())));
+                    }
+                    let _ = sink.close_tx.send(err);
                 }
             }
         }
@@ -472,6 +479,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                         target_addr,
                         data_tx,
                         close_tx,
+                        ack_tx,
                     } => {
                         let target_dev = {
                             let map = fwd_sessions.read().await;
@@ -482,13 +490,18 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                 .or_else(|| map.values().next().map(|s| s.device_id.clone()))
                         };
                         let Some(target_dev_id) = target_dev else {
+                            let _ = ack_tx.send(Err("未找到在线目标节点".to_string()));
                             let _ = close_tx.send(Some("未找到在线目标节点".to_string()));
                             continue;
                         };
-                        fwd_streams
-                            .write()
-                            .await
-                            .insert(stream_id, LocalStreamSink { data_tx, close_tx: close_tx.clone() });
+                        fwd_streams.write().await.insert(
+                            stream_id,
+                            LocalStreamSink {
+                                data_tx,
+                                close_tx: close_tx.clone(),
+                                ack_tx: Some(ack_tx),
+                            },
+                        );
                         let payload = serde_json::json!({ "stream_id": stream_id, "target": target_addr });
                         if !send_encrypted_to_peer(
                             &fwd_sessions,
@@ -502,7 +515,11 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                         )
                         .await
                         {
-                            fwd_streams.write().await.remove(&stream_id);
+                            if let Some(mut sink) = fwd_streams.write().await.remove(&stream_id) {
+                                if let Some(ack) = sink.ack_tx.take() {
+                                    let _ = ack.send(Err("P2P 通道尚未建立".to_string()));
+                                }
+                            }
                             let _ = close_tx.send(Some("P2P 通道尚未建立".to_string()));
                         }
                     }
