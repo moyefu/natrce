@@ -376,14 +376,24 @@ pub async fn ensure_tun_open(rt_arc: &Arc<RwLock<RuntimeState>>) {
 
 /// 真实启动/重启端口映射 TCP 监听器并回显每条规则状态
 pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
-    let rules = {
+    let (old_tasks, is_pf, rules) = {
         let mut rt = rt_arc.write().await;
-        rt.stop_forwarders();
-        if rt.room_mode != "port_forward" {
-            return;
-        }
-        rt.config.port_forwards.clone()
+        let old_tasks: Vec<JoinHandle<()>> = rt.forward_tasks.drain(..).collect();
+        rt.forward_statuses.clear();
+        let is_pf = rt.room_mode == "port_forward";
+        let rules = rt.config.port_forwards.clone();
+        (old_tasks, is_pf, rules)
     };
+
+    // 确保旧 TcpListener 任务完全退出并释放端口，避免同端口热重载触发 os error 10048 / 98
+    for task in old_tasks {
+        task.abort();
+        let _ = task.await;
+    }
+
+    if !is_pf {
+        return;
+    }
 
     let mut handles = Vec::new();
     let mut statuses = Vec::new();

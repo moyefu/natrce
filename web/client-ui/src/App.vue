@@ -8,6 +8,8 @@ import {
   Terminal,
   Plus,
   Trash2,
+  Pencil,
+  X,
   Shield,
   RefreshCw,
   LogOut,
@@ -88,8 +90,18 @@ const status = ref({
 })
 
 const logs = ref([])
-const newRoute = ref('')
-const newFwd = ref({ name: '', protocol: 'tcp', bind_addr: '0.0.0.0', local_port: 8080, remote_vip: '10.144.0.1', remote_port: 80, enabled: true })
+const fwdModal = ref({
+  open: false,
+  editIndex: -1,
+  saving: false,
+  form: { name: '', protocol: 'tcp', bind_addr: '0.0.0.0', local_port: 8080, remote_vip: '10.144.0.1', remote_port: 80, enabled: true },
+})
+const routeModal = ref({
+  open: false,
+  editIndex: -1,
+  saving: false,
+  cidr: '',
+})
 let timer = null
 
 function notify(msg) {
@@ -310,9 +322,9 @@ async function toggleUnattended() {
     notify(
       next
         ? (status.value.role === 'host'
-            ? '已开启无人值守：下次启动将自动开房'
-            : '已开启无人值守：启动立即自动重连（主动离开房间将自动关闭）')
-        : '已关闭无人值守模式',
+            ? '已开启自动重连：下次启动将自动开房'
+            : '已开启自动重连：启动立即自动重连（主动离开房间将自动关闭）')
+        : '已关闭自动重连模式',
     )
     await refresh()
   } catch (e) {
@@ -320,37 +332,178 @@ async function toggleUnattended() {
   }
 }
 
+async function persistConfig(nextConfig, successMsg = '配置已生效并加密保存') {
+  const res = await api('/api/config', { method: 'PUT', body: JSON.stringify(nextConfig) })
+  await refresh()
+  const failed = (res.forward_statuses || []).find((f) => !f.active && f.error)
+  if (res.tun_error) {
+    notify(`已保存，但虚拟网卡创建失败：${res.tun_error}`)
+  } else if (failed) {
+    notify(`已保存，但「${failed.name}」监听失败：${failed.error}`)
+  } else {
+    notify(successMsg)
+  }
+  return res
+}
+
 async function saveConfig() {
   try {
-    const res = await api('/api/config', { method: 'PUT', body: JSON.stringify(status.value.config) })
-    if (res.tun_error) {
-      notify(`已保存，但虚拟网卡创建失败：${res.tun_error}`)
-    } else {
-      notify('配置已生效并加密保存')
-    }
-    await refresh()
+    await persistConfig(status.value.config)
   } catch (e) {
     notify(e.message)
   }
 }
 
-function addRoute() {
-  const v = newRoute.value.trim()
-  if (!v) return
-  if (!status.value.config.subnet_routes.includes(v)) {
-    status.value.config.subnet_routes.push(v)
+function defaultPeerVip() {
+  return status.value.peers?.[0]?.virtual_ip || '10.144.0.1'
+}
+
+function openAddForward() {
+  fwdModal.value = {
+    open: true,
+    editIndex: -1,
+    saving: false,
+    form: {
+      name: '',
+      protocol: 'tcp',
+      bind_addr: '0.0.0.0',
+      local_port: 18080,
+      remote_vip: defaultPeerVip(),
+      remote_port: 80,
+      enabled: true,
+    },
   }
-  newRoute.value = ''
 }
 
-function removeRoute(idx) {
-  status.value.config.subnet_routes.splice(idx, 1)
+function openEditForward(idx) {
+  const rule = status.value.config.port_forwards[idx]
+  if (!rule) return
+  fwdModal.value = {
+    open: true,
+    editIndex: idx,
+    saving: false,
+    form: {
+      name: rule.name || '',
+      protocol: rule.protocol || 'tcp',
+      bind_addr: rule.bind_addr || '0.0.0.0',
+      local_port: Number(rule.local_port) || 8080,
+      remote_vip: rule.remote_vip || defaultPeerVip(),
+      remote_port: Number(rule.remote_port) || 80,
+      enabled: rule.enabled !== false,
+    },
+  }
 }
 
-function addForward() {
-  if (!newFwd.value.name.trim()) return notify('请填写规则名称')
-  status.value.config.port_forwards.push({ ...newFwd.value })
-  newFwd.value = { name: '', protocol: 'tcp', bind_addr: '0.0.0.0', local_port: 8080, remote_vip: '10.144.0.1', remote_port: 80, enabled: true }
+function closeForwardModal() {
+  fwdModal.value.open = false
+}
+
+async function submitForwardModal() {
+  const f = fwdModal.value.form
+  const name = (f.name || '').trim()
+  const remoteVip = (f.remote_vip || '').trim()
+  const localPort = Number(f.local_port)
+  const remotePort = Number(f.remote_port)
+  const idx = fwdModal.value.editIndex
+  if (!name) return notify('请填写规则名称')
+  if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) return notify('本地端口需在 1–65535 之间')
+  if (!remoteVip) return notify('请填写对端虚拟 IP')
+  if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) return notify('远端端口需在 1–65535 之间')
+  const list = [...(status.value.config.port_forwards || [])]
+  if (f.enabled && list.some((r, i) => i !== idx && r.enabled && Number(r.local_port) === localPort)) {
+    return notify(`本地端口 ${localPort} 已被其他启用规则占用`)
+  }
+  const entry = {
+    name,
+    protocol: f.protocol || 'tcp',
+    bind_addr: f.bind_addr || '0.0.0.0',
+    local_port: localPort,
+    remote_vip: remoteVip,
+    remote_port: remotePort,
+    enabled: !!f.enabled,
+  }
+  if (idx >= 0) list[idx] = entry
+  else list.push(entry)
+  fwdModal.value.saving = true
+  try {
+    await persistConfig({ ...status.value.config, port_forwards: list }, idx >= 0 ? `映射「${name}」已更新并生效` : `映射「${name}」已添加并生效`)
+    fwdModal.value.open = false
+  } catch (e) {
+    notify(e.message)
+  } finally {
+    fwdModal.value.saving = false
+  }
+}
+
+async function toggleForwardEnabled(idx) {
+  const list = (status.value.config.port_forwards || []).map((r, i) => (i === idx ? { ...r, enabled: !r.enabled } : r))
+  const target = list[idx]
+  if (!target) return
+  if (target.enabled && list.some((r, i) => i !== idx && r.enabled && Number(r.local_port) === Number(target.local_port))) {
+    return notify(`本地端口 ${target.local_port} 已被其他启用规则占用`)
+  }
+  try {
+    await persistConfig({ ...status.value.config, port_forwards: list }, target.enabled ? `已启用「${target.name}」` : `已停用「${target.name}」`)
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
+async function deleteForward(idx) {
+  const target = status.value.config.port_forwards[idx]
+  if (!target) return
+  if (!window.confirm(`确定删除端口映射「${target.name}」(${target.local_port} → ${target.remote_vip}:${target.remote_port})？`)) return
+  const list = status.value.config.port_forwards.filter((_, i) => i !== idx)
+  try {
+    await persistConfig({ ...status.value.config, port_forwards: list }, `已删除映射「${target.name}」`)
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
+function openAddRoute() {
+  routeModal.value = { open: true, editIndex: -1, saving: false, cidr: '' }
+}
+
+function openEditRoute(idx) {
+  const cidr = status.value.config.subnet_routes[idx]
+  if (!cidr) return
+  routeModal.value = { open: true, editIndex: idx, saving: false, cidr }
+}
+
+function closeRouteModal() {
+  routeModal.value.open = false
+}
+
+async function submitRouteModal() {
+  const cidr = (routeModal.value.cidr || '').trim()
+  const idx = routeModal.value.editIndex
+  if (!/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(cidr)) return notify('请输入合法的 IPv4 CIDR（如 192.168.1.0/24）')
+  const list = [...(status.value.config.subnet_routes || [])]
+  if (list.some((r, i) => i !== idx && r === cidr)) return notify(`子网 ${cidr} 已存在`)
+  if (idx >= 0) list[idx] = cidr
+  else list.push(cidr)
+  routeModal.value.saving = true
+  try {
+    await persistConfig({ ...status.value.config, subnet_routes: list }, idx >= 0 ? `子网 ${cidr} 已更新并同步` : `子网 ${cidr} 已申报并同步`)
+    routeModal.value.open = false
+  } catch (e) {
+    notify(e.message)
+  } finally {
+    routeModal.value.saving = false
+  }
+}
+
+async function deleteRoute(idx) {
+  const cidr = status.value.config.subnet_routes[idx]
+  if (!cidr) return
+  if (!window.confirm(`确定删除已申报的子网路由「${cidr}」？`)) return
+  const list = status.value.config.subnet_routes.filter((_, i) => i !== idx)
+  try {
+    await persistConfig({ ...status.value.config, subnet_routes: list }, `已删除子网 ${cidr}`)
+  } catch (e) {
+    notify(e.message)
+  }
 }
 
 function transportLabel(t) {
@@ -365,7 +518,15 @@ function transportLabel(t) {
   return map[t] || map.offline
 }
 
+function handleKeydown(e) {
+  if (e.key === 'Escape') {
+    fwdModal.value.open = false
+    routeModal.value.open = false
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
   bootstrap()
   timer = setInterval(() => {
     if (authed.value) refresh()
@@ -373,6 +534,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
   if (timer) clearInterval(timer)
 })
 </script>
@@ -652,57 +814,74 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Mode-exclusive Tab: Subnet OR Port Forward -->
+      <!-- Mode-exclusive Tab: Subnet OR Port Forward (Modal per-item save) -->
       <div v-if="tab === 'mode' && status.room_mode === 'subnet'" class="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 dark:border-slate-800 dark:bg-slate-900">
-        <div>
-          <h3 class="font-semibold">子网路由申报（房主专属 · 同步广播至所有加入方）</h3>
-          <p class="mt-0.5 text-xs text-slate-500">保存后会自动向服务端同步，并触发本机与所有加入方创建真实虚拟网卡（需要管理员/root 权限及 Windows wintu​n.dll）。</p>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 class="font-semibold">子网路由申报（房主专属 · 同步广播至所有加入方）</h3>
+            <p class="mt-0.5 text-xs text-slate-500">每条子网通过弹窗单独添加/编辑并立即同步至服务端，自动触发虚拟网卡激活。</p>
+          </div>
+          <button @click="openAddRoute" class="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-700">
+            <Plus class="h-4 w-4" /> 申报子网
+          </button>
         </div>
-        <div class="flex gap-2">
-          <input v-model="newRoute" placeholder="例如：192.168.1.0/24" class="flex-1 rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700" />
-          <button @click="addRoute" class="flex items-center gap-1 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white"><Plus class="h-4 w-4" /> 添加</button>
+        <div v-if="!status.config.subnet_routes?.length" class="rounded-xl border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400 dark:border-slate-800">
+          暂未申报子网路由，点击右上角「申报子网」添加。
         </div>
-        <div class="flex flex-wrap gap-2">
-          <div v-for="(r, idx) in status.config.subnet_routes" :key="r" class="flex items-center gap-2 rounded-xl bg-slate-100 px-3 py-1.5 font-mono text-xs dark:bg-slate-800">
-            {{ r }} <button @click="removeRoute(idx)" class="text-rose-500"><Trash2 class="h-3.5 w-3.5" /></button>
+        <div v-else class="space-y-2 text-xs">
+          <div v-for="(r, idx) in status.config.subnet_routes" :key="r" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-4 py-3 dark:bg-slate-800">
+            <div class="flex items-center gap-2.5">
+              <Network class="h-4 w-4 text-indigo-500" />
+              <span class="font-mono text-sm font-medium">{{ r }}</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button @click="openEditRoute(idx)" class="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                <Pencil class="h-3.5 w-3.5" /> 编辑
+              </button>
+              <button @click="deleteRoute(idx)" class="flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-rose-600 hover:bg-rose-100 dark:bg-rose-950 dark:text-rose-300">
+                <Trash2 class="h-3.5 w-3.5" /> 删除
+              </button>
+            </div>
           </div>
         </div>
-        <button @click="saveConfig" class="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-700">保存并同步子网（激活虚拟网卡）</button>
       </div>
 
       <div v-if="tab === 'mode' && status.room_mode === 'port_forward'" class="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 dark:border-slate-800 dark:bg-slate-900">
-        <div>
-          <h3 class="font-semibold">P2P 加密 TCP 端口映射（房主与加入方均可用 · 免网卡）</h3>
-          <p class="mt-0.5 text-xs text-slate-500">本地监听后经 X25519 + ChaCha20-Poly1305 隧道直达远端节点目标端口（默认 0.0.0.0 允许局域网访问）。</p>
-        </div>
-        <div class="grid gap-2 sm:grid-cols-6">
-          <input v-model="newFwd.name" placeholder="名称 (如 NAS)" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
-          <select v-model="newFwd.bind_addr" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700">
-            <option value="0.0.0.0">0.0.0.0 (局域网)</option>
-            <option value="127.0.0.1">127.0.0.1 (仅本机)</option>
-          </select>
-          <select v-model="newFwd.protocol" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700">
-            <option value="tcp">TCP</option>
-          </select>
-          <input v-model.number="newFwd.local_port" type="number" placeholder="本地端口" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
-          <input v-model="newFwd.remote_vip" placeholder="对端虚拟IP" class="rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700" />
-          <div class="flex gap-2">
-            <input v-model.number="newFwd.remote_port" type="number" placeholder="远端端口" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700" />
-            <button @click="addForward" class="rounded-xl bg-indigo-600 px-3 text-white"><Plus class="h-4 w-4" /></button>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 class="font-semibold">P2P 加密 TCP 端口映射（房主与加入方均可用 · 免网卡）</h3>
+            <p class="mt-0.5 text-xs text-slate-500">每条规则通过弹窗单独保存并立即生效，经 X25519 + ChaCha20-Poly1305 隧道直达对端目标端口。</p>
           </div>
+          <button @click="openAddForward" class="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-700">
+            <Plus class="h-4 w-4" /> 新增映射
+          </button>
         </div>
-        <div class="space-y-2 text-xs">
-          <div v-for="(f, idx) in status.config.port_forwards" :key="idx" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5 dark:bg-slate-800">
-            <div class="flex items-center gap-2">
-              <span class="font-semibold">{{ f.name }}</span>
-              <span class="font-mono text-slate-500">{{ f.bind_addr || '0.0.0.0' }}:{{ f.local_port }} → [{{ f.remote_vip }}]:{{ f.remote_port }}</span>
-              <span v-if="forwardStatusFor(f)?.active" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">监听中</span>
-              <span v-else-if="forwardStatusFor(f)?.error" class="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700">失败：{{ forwardStatusFor(f).error }}</span>
+        <div v-if="!status.config.port_forwards?.length" class="rounded-xl border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400 dark:border-slate-800">
+          暂无端口映射规则，点击右上角「新增映射」添加。
+        </div>
+        <div v-else class="space-y-2 text-xs">
+          <div v-for="(f, idx) in status.config.port_forwards" :key="idx" class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-3 dark:bg-slate-800">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <span class="text-sm font-semibold">{{ f.name }}</span>
+              <span class="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-600 dark:bg-slate-700 dark:text-slate-300">{{ f.protocol || 'tcp' }}</span>
+              <span class="font-mono text-slate-600 dark:text-slate-300">{{ f.bind_addr || '0.0.0.0' }}:{{ f.local_port }} → [{{ f.remote_vip }}]:{{ f.remote_port }}</span>
+              <span v-if="!f.enabled" class="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">已停用</span>
+              <span v-else-if="forwardStatusFor(f)?.active" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">监听中</span>
+              <span v-else-if="forwardStatusFor(f)?.error" class="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700 dark:bg-rose-950 dark:text-rose-300">失败：{{ forwardStatusFor(f).error }}</span>
             </div>
-            <button @click="status.config.port_forwards.splice(idx, 1)" class="text-rose-500">移除</button>
+            <div class="flex items-center gap-2">
+              <button @click="toggleForwardEnabled(idx)" :class="f.enabled ? 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300' : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300'" class="rounded-lg border px-2.5 py-1">
+                {{ f.enabled ? '停用' : '启用' }}
+              </button>
+              <button @click="openEditForward(idx)" class="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                <Pencil class="h-3.5 w-3.5" /> 编辑
+              </button>
+              <button @click="deleteForward(idx)" class="flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 text-rose-600 hover:bg-rose-100 dark:bg-rose-950 dark:text-rose-300">
+                <Trash2 class="h-3.5 w-3.5" /> 删除
+              </button>
+            </div>
           </div>
         </div>
-        <button @click="saveConfig" class="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-700">保存并应用端口映射</button>
       </div>
 
       <!-- Host Advanced Settings -->
@@ -732,6 +911,101 @@ onUnmounted(() => {
       <div v-if="tab === 'logs'" class="rounded-2xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs text-emerald-400">
         <div v-if="!logs.length" class="text-slate-500">暂无日志输出...</div>
         <div v-for="(line, i) in logs" :key="i" class="leading-relaxed">{{ line }}</div>
+      </div>
+    </div>
+
+    <!-- Port Forward Modal -->
+    <div v-if="fwdModal.open" @click.self="closeForwardModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+      <div class="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div class="mb-4 flex items-center justify-between">
+          <h3 class="text-base font-bold">{{ fwdModal.editIndex >= 0 ? '编辑端口映射' : '新增端口映射' }}</h3>
+          <button @click="closeForwardModal" class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <form @submit.prevent="submitForwardModal" class="space-y-4">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs text-slate-500">规则名称</label>
+              <input v-model="fwdModal.form.name" placeholder="如：NAS / Nginx / SSH" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs text-slate-500">监听范围</label>
+              <select v-model="fwdModal.form.bind_addr" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm outline-none focus:border-indigo-500 dark:border-slate-700">
+                <option value="0.0.0.0">0.0.0.0（允许局域网）</option>
+                <option value="127.0.0.1">127.0.0.1（仅本机）</option>
+              </select>
+            </div>
+            <div>
+              <label class="mb-1 block text-xs text-slate-500">协议</label>
+              <select v-model="fwdModal.form.protocol" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-sm outline-none focus:border-indigo-500 dark:border-slate-700">
+                <option value="tcp">TCP</option>
+              </select>
+            </div>
+            <div>
+              <label class="mb-1 block text-xs text-slate-500">本地监听端口</label>
+              <input v-model.number="fwdModal.form.local_port" type="number" min="1" max="65535" placeholder="18080" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs text-slate-500">对端虚拟 IP</label>
+              <input v-model="fwdModal.form.remote_vip" placeholder="10.144.0.1" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs text-slate-500">远端目标端口</label>
+              <input v-model.number="fwdModal.form.remote_port" type="number" min="1" max="65535" placeholder="80" class="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
+            </div>
+          </div>
+          <div v-if="status.peers?.length" class="space-y-1.5">
+            <div class="text-[11px] text-slate-500">点击快速填入在线对端：</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="p in status.peers"
+                :key="p.device_id"
+                type="button"
+                @click="fwdModal.form.remote_vip = p.virtual_ip"
+                :class="fwdModal.form.remote_vip === p.virtual_ip ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'"
+                class="rounded-lg border px-2.5 py-1 font-mono text-[11px]"
+              >
+                {{ p.name }} · {{ p.virtual_ip }}
+              </button>
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <input v-model="fwdModal.form.enabled" type="checkbox" class="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" />
+            保存后立即启用此映射
+          </label>
+          <div class="flex items-center justify-end gap-2.5 pt-2">
+            <button type="button" @click="closeForwardModal" class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">取消</button>
+            <button type="submit" :disabled="fwdModal.saving" class="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-60">
+              {{ fwdModal.saving ? '保存中...' : '保存并生效' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Subnet Route Modal -->
+    <div v-if="routeModal.open" @click.self="closeRouteModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+      <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div class="mb-4 flex items-center justify-between">
+          <h3 class="text-base font-bold">{{ routeModal.editIndex >= 0 ? '编辑子网路由' : '申报子网路由' }}</h3>
+          <button @click="closeRouteModal" class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <form @submit.prevent="submitRouteModal" class="space-y-4">
+          <div>
+            <label class="mb-1 block text-xs text-slate-500">子网 CIDR（IPv4）</label>
+            <input v-model="routeModal.cidr" placeholder="例如：192.168.1.0/24" class="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 font-mono text-sm outline-none focus:border-indigo-500 dark:border-slate-700" required />
+            <p class="mt-1.5 text-[11px] text-slate-400">保存后将立即同步至服务端，并触发本机与所有加入方创建虚拟网卡。</p>
+          </div>
+          <div class="flex items-center justify-end gap-2.5 pt-2">
+            <button type="button" @click="closeRouteModal" class="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">取消</button>
+            <button type="submit" :disabled="routeModal.saving" class="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-60">
+              {{ routeModal.saving ? '同步中...' : '保存并同步' }}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   </div>
