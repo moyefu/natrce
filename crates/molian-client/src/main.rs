@@ -475,7 +475,7 @@ pub async fn restart_forwarders(rt_arc: &Arc<RwLock<RuntimeState>>) {
                     }
                     let (mut rd, mut wr) = stream.into_split();
                     let read_task = tokio::spawn(async move {
-                        let mut buf = vec![0u8; 4096];
+                        let mut buf = vec![0u8; 1200];
                         loop {
                             match rd.read(&mut buf).await {
                                 Ok(0) | Err(_) => break,

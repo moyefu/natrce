@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 use axum::extract::ws::{Message, WebSocket};
 use chrono::Utc;
@@ -14,6 +17,7 @@ use molian_proto::ServerMode;
 
 #[derive(Clone)]
 pub struct OnlinePeer {
+    pub conn_id: u64,
     pub info: PeerEndpointInfo,
     pub network_id: String,
     pub tx: mpsc::UnboundedSender<String>,
@@ -109,6 +113,29 @@ impl SignalingHub {
         }
     }
 
+    /// 仅当当前注册的连接 ID 与断线连接匹配时才移除，防止旧半开连接误踢新重连会话
+    pub async fn unregister_conn(&self, device_id: &str, conn_id: u64) -> bool {
+        let removed = {
+            let mut map = self.peers.write().await;
+            if map.get(device_id).map(|p| p.conn_id == conn_id).unwrap_or(false) {
+                map.remove(device_id)
+            } else {
+                None
+            }
+        };
+        if let Some(peer) = removed {
+            let msg = serde_json::to_string(&ServerSignal::PeerOffline {
+                device_id: device_id.to_string(),
+            })
+            .unwrap_or_default();
+            self.broadcast_network(&peer.network_id, Some(device_id), &msg)
+                .await;
+            true
+        } else {
+            false
+        }
+    }
+
     pub async fn peers_in_network(&self, network_id: &str, exclude_id: &str) -> Vec<PeerEndpointInfo> {
         let map = self.peers.read().await;
         map.values()
@@ -192,6 +219,7 @@ pub async fn handle_signaling_socket(
     jwt_secret: String,
     forced_mode: ServerMode,
 ) {
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -458,6 +486,7 @@ pub async fn handle_signaling_socket(
                 let _ = tx.send(welcome);
 
                 hub.register(OnlinePeer {
+                    conn_id,
                     info,
                     network_id: network_id.clone(),
                     tx: tx.clone(),
@@ -584,41 +613,45 @@ pub async fn handle_signaling_socket(
     }
 
     if let Some(dev_id) = authed_device_id {
-        hub.unregister(&dev_id).await;
-        if let Some(net_id) = authed_network_id {
-            let host_row: Option<(Option<String>, String)> =
-                sqlx::query_as("SELECT host_device_id, host_last_reason FROM networks WHERE id = ?")
-                    .bind(&net_id)
-                    .fetch_optional(&pool)
-                    .await
-                    .unwrap_or(None);
-            if let Some((Some(hdev), last_reason)) = host_row {
-                if hdev == dev_id && last_reason != "closed" && last_reason != "config_changed" {
-                    let _ = sqlx::query("UPDATE networks SET host_last_reason = 'offline' WHERE id = ?")
+        let removed = hub.unregister_conn(&dev_id, conn_id).await;
+        if removed {
+            if let Some(net_id) = authed_network_id {
+                let host_row: Option<(Option<String>, String)> =
+                    sqlx::query_as("SELECT host_device_id, host_last_reason FROM networks WHERE id = ?")
                         .bind(&net_id)
-                        .execute(&pool)
-                        .await;
-                    let hub_grace = Arc::clone(&hub);
-                    let net_grace = net_id.clone();
-                    let hdev_grace = dev_id.clone();
-                    let handle = tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        if !hub_grace.is_online(&hdev_grace).await {
-                            hub_grace
-                                .kick_network_guests(
-                                    &net_grace,
-                                    Some(&hdev_grace),
-                                    "host_offline_timeout",
-                                    "房主离线超时（30秒），房间已自动断开",
-                                )
-                                .await;
-                        }
-                    });
-                    hub.set_host_grace(net_id, handle).await;
+                        .fetch_optional(&pool)
+                        .await
+                        .unwrap_or(None);
+                if let Some((Some(hdev), last_reason)) = host_row {
+                    if hdev == dev_id && last_reason != "closed" && last_reason != "config_changed" {
+                        let _ = sqlx::query("UPDATE networks SET host_last_reason = 'offline' WHERE id = ?")
+                            .bind(&net_id)
+                            .execute(&pool)
+                            .await;
+                        let hub_grace = Arc::clone(&hub);
+                        let net_grace = net_id.clone();
+                        let hdev_grace = dev_id.clone();
+                        let handle = tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            if !hub_grace.is_online(&hdev_grace).await {
+                                hub_grace
+                                    .kick_network_guests(
+                                        &net_grace,
+                                        Some(&hdev_grace),
+                                        "host_offline_timeout",
+                                        "房主离线超时（30秒），房间已自动断开",
+                                    )
+                                    .await;
+                            }
+                        });
+                        hub.set_host_grace(net_id, handle).await;
+                    }
                 }
             }
+            info!("signaling socket closed: device={} reason={}", dev_id, close_reason);
+        } else {
+            info!("stale signaling socket closed (kept newer conn): device={} conn_id={} reason={}", dev_id, conn_id, close_reason);
         }
-        info!("signaling socket closed: device={} reason={}", dev_id, close_reason);
     } else {
         info!("signaling socket closed before auth: reason={}", close_reason);
     }

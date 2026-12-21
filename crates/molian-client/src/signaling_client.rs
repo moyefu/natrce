@@ -124,7 +124,7 @@ async fn handle_tcp_frame(
                         let relay_rd = Arc::clone(&relay_c);
                         let from_rd = from_device_id.clone();
                         let read_task = tokio::spawn(async move {
-                            let mut buf = vec![0u8; 4096];
+                            let mut buf = vec![0u8; 1200];
                             loop {
                                 match rd.read(&mut buf).await {
                                     Ok(0) | Err(_) => break,
