@@ -915,7 +915,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Port Forward Modal -->
-    <div v-if="fwdModal.open" @click.self="closeForwardModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+    <div v-if="fwdModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
       <div class="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-4 flex items-center justify-between">
           <h3 class="text-base font-bold">{{ fwdModal.editIndex >= 0 ? '编辑端口映射' : '新增端口映射' }}</h3>
@@ -985,7 +985,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Subnet Route Modal -->
-    <div v-if="routeModal.open" @click.self="closeRouteModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+    <div v-if="routeModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-4 flex items-center justify-between">
           <h3 class="text-base font-bold">{{ routeModal.editIndex >= 0 ? '编辑子网路由' : '申报子网路由' }}</h3>

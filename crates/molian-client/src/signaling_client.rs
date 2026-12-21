@@ -453,6 +453,8 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
         // 共享的对端加密会话表与 TCP 端口映射复用表
         let sessions: Arc<RwLock<HashMap<String, PeerDataSession>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let ping_sent: Arc<RwLock<HashMap<u64, std::time::Instant>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let tcp_streams: Arc<RwLock<HashMap<u32, LocalStreamSink>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let local_short_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -584,6 +586,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
         // 启动 UDP 收包循环：处理 PunchPing / PunchPong / 加密 Data / Tcp* 复用包
         let udp_recv_sock = Arc::clone(&udp_sock);
         let udp_sessions = Arc::clone(&sessions);
+        let udp_ping_sent = Arc::clone(&ping_sent);
         let udp_streams = Arc::clone(&tcp_streams);
         let udp_rt = Arc::clone(&rt);
         let udp_reply_tx = udp_tx.clone();
@@ -637,6 +640,11 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                         }
                     }
                     MessageType::PunchPong => {
+                        let measured_rtt = udp_ping_sent
+                            .write()
+                            .await
+                            .remove(&frame.header.nonce)
+                            .map(|t| t.elapsed().as_millis().max(1) as u32);
                         let mut found_dev: Option<String> = None;
                         {
                             let mut map = udp_sessions.write().await;
@@ -651,6 +659,9 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                         if let Some(dev_id) = found_dev {
                             let mut guard = udp_rt.write().await;
                             if let Some(p) = guard.peers.iter_mut().find(|p| p.device_id == dev_id) {
+                                if let Some(rtt) = measured_rtt {
+                                    p.rtt_ms = Some(rtt);
+                                }
                                 if p.transport != TransportKind::UdpDirect {
                                     p.transport = TransportKind::UdpDirect;
                                     let name = p.name.clone();
@@ -754,6 +765,9 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
 
         let mut punch_interval = tokio::time::interval(Duration::from_secs(8));
         punch_interval.tick().await;
+
+        let mut rtt_interval = tokio::time::interval(Duration::from_secs(5));
+        rtt_interval.tick().await;
 
         loop {
             if !rt.read().await.connected {
@@ -895,6 +909,36 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                         }
                     }
                 }
+                _ = rtt_interval.tick() => {
+                    // 定期向已直连对端发送 PunchPing 探测真实 RTT 并维持 NAT 映射保活
+                    let my_sid = local_short_id.load(std::sync::atomic::Ordering::Relaxed);
+                    if my_sid == 0 {
+                        continue;
+                    }
+                    let direct_targets: Vec<SocketAddr> = {
+                        let map = sessions.read().await;
+                        map.values().filter_map(|s| s.direct_addr).collect()
+                    };
+                    if direct_targets.is_empty() {
+                        continue;
+                    }
+                    let now = std::time::Instant::now();
+                    let mut sent_map = ping_sent.write().await;
+                    if sent_map.len() > 64 {
+                        sent_map.retain(|_, t| now.duration_since(*t).as_secs() < 30);
+                    }
+                    for addr in direct_targets {
+                        let nonce: u64 = rand::random();
+                        sent_map.insert(nonce, now);
+                        let ping = PacketFrame::new(
+                            FrameHeader::new(MessageType::PunchPing, my_sid, nonce),
+                            Bytes::new(),
+                        );
+                        if let Ok(enc) = ping.encode() {
+                            let _ = udp_tx.send((enc, addr));
+                        }
+                    }
+                }
                 msg = ws_read.next() => {
                     let Some(Ok(Message::Text(text))) = msg else {
                         break;
@@ -917,6 +961,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                     if !cands.is_empty() {
                                         let sock = Arc::clone(&udp_sock);
                                         let nonce: u64 = rand::random();
+                                        ping_sent.write().await.insert(nonce, std::time::Instant::now());
                                         tokio::spawn(async move {
                                             let _ = send_udp_punch_burst(&sock, &cands, short_id, nonce, 3).await;
                                         });
@@ -981,6 +1026,7 @@ pub async fn run_signaling_loop(rt: Arc<RwLock<RuntimeState>>) {
                                     if !cands.is_empty() {
                                         let sock = Arc::clone(&udp_sock);
                                         let nonce: u64 = rand::random();
+                                        ping_sent.write().await.insert(nonce, std::time::Instant::now());
                                         tokio::spawn(async move {
                                             let _ = send_udp_punch_burst(&sock, &cands, my_sid, nonce, 3).await;
                                         });
