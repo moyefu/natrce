@@ -550,7 +550,7 @@ onUnmounted(() => {
     <div v-if="hasConsolePassword && !authed" class="flex min-h-screen items-center justify-center p-4">
       <div class="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center gap-3">
-          <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
+          <img src="/logo.png" alt="墨连" class="h-11 w-11 rounded-xl object-cover shadow-sm" />
           <div>
             <h1 class="text-xl font-bold">控制台已锁定</h1>
             <p class="text-xs text-slate-500">请输入独立的控制台访问密码（启动终端也会显示）</p>
@@ -580,7 +580,7 @@ onUnmounted(() => {
     <div v-if="authed && !status.logged_in" class="flex min-h-screen items-center justify-center p-4">
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center gap-3">
-          <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
+          <img src="/logo.png" alt="墨连" class="h-11 w-11 rounded-xl object-cover shadow-sm" />
           <div>
             <h1 class="text-xl font-bold">墨连 MoLian</h1>
             <p class="text-xs text-slate-500">{{ uiMeta.has_saved_account ? '控制台已锁定，请输入绑定账号密码解锁' : '登录账号后开启服务或通过 8 位房间号加入' }}</p>
@@ -620,7 +620,7 @@ onUnmounted(() => {
     <div v-else-if="authed && status.role === 'none'" class="mx-auto max-w-4xl px-4 py-8">
       <header class="mb-6 flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="flex items-center gap-3">
-          <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 font-bold text-white">墨</div>
+          <img src="/logo.png" alt="墨连" class="h-10 w-10 rounded-xl object-cover shadow-sm" />
           <div>
             <h1 class="text-lg font-bold">墨连 MoLian · 组网大厅</h1>
             <p class="text-xs text-slate-500">当前账号：{{ status.user?.username }} · 每账号绑定唯一 8 位房间号</p>
@@ -698,7 +698,7 @@ onUnmounted(() => {
     <div v-else-if="authed" class="mx-auto max-w-5xl px-4 py-6">
       <header class="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="flex items-center gap-3">
-          <div class="flex h-11 w-11 items-center justify-center rounded-xl text-lg font-bold text-white" :class="status.role === 'host' ? 'bg-indigo-600' : 'bg-emerald-600'">墨</div>
+          <img src="/logo.png" alt="墨连" class="h-11 w-11 rounded-xl object-cover shadow-sm ring-2" :class="status.role === 'host' ? 'ring-indigo-500' : 'ring-emerald-500'" />
           <div>
             <div class="flex flex-wrap items-center gap-2">
               <h1 class="text-lg font-bold">墨连 MoLian</h1>

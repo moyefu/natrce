@@ -35,3 +35,6 @@ lettre.workspace = true
 ipnetwork.workspace = true
 blake3.workspace = true
 hex.workspace = true
+
+[build-dependencies]
+winres = "0.1"

@@ -463,7 +463,7 @@ onMounted(async () => {
     <div v-if="pubInfo.needs_setup" class="flex min-h-screen items-center justify-center p-4">
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center gap-3">
-          <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
+          <img src="/logo.png" alt="墨连" class="h-10 w-10 rounded-xl object-cover shadow-sm" />
           <div>
             <h1 class="text-xl font-bold">墨连服务端初始化</h1>
             <p class="text-xs text-slate-500">请从服务端启动日志中复制 Setup Token</p>
@@ -484,7 +484,7 @@ onMounted(async () => {
       <header class="sticky top-0 z-30 border-b border-slate-200/80 bg-white/80 backdrop-blur dark:border-slate-800/80 dark:bg-slate-950/80">
         <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-3.5">
           <div class="flex items-center gap-3">
-            <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-base font-bold text-white shadow-sm">墨</div>
+            <img src="/logo.png" alt="墨连" class="h-9 w-9 rounded-xl object-cover shadow-sm" />
             <div class="flex items-center gap-2.5">
               <span class="text-lg font-bold tracking-tight">墨连 MoLian</span>
               <span
@@ -602,7 +602,7 @@ onMounted(async () => {
       <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-6 flex items-center justify-between">
           <button @click="view = 'landing'" class="flex items-center gap-3 text-left">
-            <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-lg font-bold text-white">墨</div>
+            <img src="/logo.png" alt="墨连" class="h-10 w-10 rounded-xl object-cover shadow-sm" />
             <div>
               <h1 class="text-xl font-bold">墨连 MoLian</h1>
               <p class="text-xs text-slate-500">返回首页</p>
@@ -644,7 +644,7 @@ onMounted(async () => {
     <div v-else-if="view === 'console' && !isAdmin" class="mx-auto max-w-3xl px-4 py-10">
       <header class="mb-6 flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div class="flex items-center gap-3">
-          <button @click="view = 'landing'" class="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 font-bold text-white">墨</button>
+          <button @click="view = 'landing'" class="flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl shadow-sm"><img src="/logo.png" alt="墨连" class="h-10 w-10 object-cover" /></button>
           <div>
             <h1 class="font-bold">欢迎，{{ user?.username }}</h1>
             <p class="text-xs text-slate-500">{{ user?.email }}</p>
@@ -692,7 +692,7 @@ onMounted(async () => {
     <div v-else class="flex min-h-screen">
       <aside class="w-60 shrink-0 border-r border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <button @click="view = 'landing'" class="mb-6 flex w-full items-center gap-3 px-2 text-left">
-          <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 font-bold text-white">墨</div>
+          <img src="/logo.png" alt="墨连" class="h-9 w-9 rounded-xl object-cover shadow-sm" />
           <div>
             <div class="font-bold leading-tight">墨连 MoLian</div>
             <div class="text-[11px] text-slate-500">{{ isPublic ? '公共纯 P2P 运维' : '自建服务端运维' }}</div>
